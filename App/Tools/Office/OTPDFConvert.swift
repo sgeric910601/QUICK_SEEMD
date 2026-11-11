@@ -191,8 +191,49 @@ enum OTPDFConvert {
         return out
     }
 
-    /// 一頁 → 文字格子（列 × 欄）。
+    /// 一頁 → 文字格子（列 × 欄）。有框線的表格用框線決定儲存格（合併儲存格的文字放在左上角那格），
+    /// 表格上下方的文字維持依位置分欄；各段依垂直位置接起來，欄數不足的列補空白。
     static func tableGrid(_ page: OTPageText) -> [[String]] {
+        let tables = OTLattice.tables(page.rulings).filter { t in
+            t.cells.count >= 4 && page.lines.filter { t.frame.insetBy(dx: -2, dy: -2).contains(CGPoint(x: $0.frame.midX, y: $0.frame.midY)) }.count >= 2
+        }
+        guard !tables.isEmpty else { return streamGrid(page) }
+        var segments: [(top: CGFloat, rows: [[String]])] = []
+        var rest = page.lines
+        for t in tables {
+            let area = t.frame.insetBy(dx: -2, dy: -2)
+            let inside = rest.filter { area.contains(CGPoint(x: $0.frame.midX, y: $0.frame.midY)) }
+            rest.removeAll { area.contains(CGPoint(x: $0.frame.midX, y: $0.frame.midY)) }
+            let table = OTLayout.latticeTable(t, lines: inside)
+            var grid = Array(repeating: Array(repeating: "", count: t.cols), count: t.rows)
+            for r in 0..<t.rows {
+                for c in 0..<t.cols {
+                    grid[r][c] = OTLayout.readingOrder(table.cells[r][c]).map(\.text).joined(separator: " ")
+                        .replacingOccurrences(of: "\t", with: " ").trimmingCharacters(in: .whitespaces)
+                }
+            }
+            segments.append((t.frame.minY, grid))
+        }
+        // 表格以外的文字：依表格切成上、中、下幾段，各自分欄
+        let cuts = tables.flatMap { [$0.frame.minY, $0.frame.maxY] }.sorted()
+        var bands: [[OTTextLine]] = Array(repeating: [], count: cuts.count + 1)
+        for line in rest {
+            let k = cuts.filter { $0 <= line.frame.midY }.count
+            bands[k].append(line)
+        }
+        for lines in bands where !lines.isEmpty {
+            var sub = page
+            sub.lines = lines
+            sub.rulings = OTRulings()
+            segments.append((lines.map(\.frame.minY).min() ?? 0, streamGrid(sub)))
+        }
+        let rows = segments.sorted { $0.top < $1.top }.flatMap(\.rows)
+        let width = rows.map(\.count).max() ?? 0
+        return rows.map { $0 + Array(repeating: "", count: width - $0.count) }
+    }
+
+    /// 沒有框線時：依文字位置重建（同一高度成一列，依各列的水平間隔切欄）。
+    static func streamGrid(_ page: OTPageText) -> [[String]] {
         let rows = OTLayout.rows(page.lines).map { OTLayout.cells(in: $0) }
         guard !rows.isEmpty else { return [] }
         let body = OTLayout.median(page.lines.map(\.size)) ?? 10

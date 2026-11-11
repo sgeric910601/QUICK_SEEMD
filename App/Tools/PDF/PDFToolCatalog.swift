@@ -6,8 +6,8 @@ import UniformTypeIdentifiers
 /// 定義分散在 App/Tools/PDF 各檔案的 `extension PDFToolCatalog` 裡。
 enum PDFToolCatalog {
     static let tools: [ToolDefinition] = [
-        merge, split, compress, toImages, fromImages, organize, deletePages, rotate,
-        watermark, pageNumbers, protect, unlock, ocr, toText, fromHTML, metadata,
+        merge, split, compress, edit, toImages, fromImages, organize, deletePages, rotate, crop, nup,
+        watermark, pageNumbers, protect, unlock, ocr, toText, fromHTML, metadata, bookmarks, attachments, repair,
     ]
 
     static let rotate = ToolDefinition(

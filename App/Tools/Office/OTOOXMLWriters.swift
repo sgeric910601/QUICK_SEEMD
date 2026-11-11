@@ -140,15 +140,26 @@ final class OTDocxBuilder {
         }
         xml += "</w:tblBorders><w:tblLayout w:type=\"fixed\"/><w:tblCellMar><w:left w:w=\"80\" w:type=\"dxa\"/><w:right w:w=\"80\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr><w:tblGrid>"
         xml += widths.map { "<w:gridCol w:w=\"\($0)\"/>" }.joined() + "</w:tblGrid>"
+        // 合併儲存格：每個格子屬於哪個合併區（起點與跨度）。被橫向吃掉的格子不輸出；縱向延續的格子輸出 vMerge。
+        func span(_ r: Int, _ c: Int) -> OTCellSpan {
+            t.merges.first { r >= $0.row && r < $0.row + $0.rowSpan && c >= $0.col && c < $0.col + $0.colSpan }
+                ?? OTCellSpan(row: r, col: c, rowSpan: 1, colSpan: 1)
+        }
         for (r, row) in t.cells.enumerated() {
             let header = r == 0 && row.allSatisfy { $0.isEmpty || $0.allSatisfy(\.isBold) } && row.contains { !$0.isEmpty }
             xml += "<w:tr>" + (header ? "<w:trPr><w:tblHeader/></w:trPr>" : "")
             for (c, cell) in row.enumerated() {
-                xml += "<w:tc><w:tcPr><w:tcW w:w=\"\(widths[min(c, widths.count - 1)])\" w:type=\"dxa\"/></w:tcPr>"
+                let s = span(r, c)
+                if c != s.col { continue }
+                let width = (c..<min(c + s.colSpan, widths.count)).reduce(0) { $0 + widths[$1] }
+                var tcPr = "<w:tcW w:w=\"\(width)\" w:type=\"dxa\"/>"
+                if s.colSpan > 1 { tcPr += "<w:gridSpan w:val=\"\(s.colSpan)\"/>" }
+                if s.rowSpan > 1 { tcPr += r == s.row ? "<w:vMerge w:val=\"restart\"/>" : "<w:vMerge/>" }
+                xml += "<w:tc><w:tcPr>\(tcPr)</w:tcPr>"
                 if cell.isEmpty {
                     xml += "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/></w:pPr></w:p>"
                 } else {
-                    let para = OTParagraph(lines: cell.sorted { $0.frame.minY < $1.frame.minY })
+                    let para = OTParagraph(lines: OTLayout.readingOrder(cell))
                     let numeric = para.lines.count == 1 && para.lines[0].text.range(of: #"^[-+(]?[$€¥£]?\s?[\d,]+(\.\d+)?%?\)?$"#, options: .regularExpression) != nil
                     xml += "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/>\(numeric ? "<w:jc w:val=\"right\"/>" : "")</w:pPr>\(para.runs.map(runXML).joined())</w:p>"
                 }

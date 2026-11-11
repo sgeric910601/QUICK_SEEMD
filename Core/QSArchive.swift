@@ -23,12 +23,22 @@ struct QSArchiveListing {
 /// 不解壓縮即可列出 ZIP / TAR / TAR.GZ / TAR.XZ 內容。
 enum QSArchive {
     static let maxEntries = 20000
+    /// 樹狀結構的最大層數（aggregate／emit 為遞迴）。
+    static let maxDepth = 32
+    /// 樹狀列表的節點（檔案＋資料夾）上限：每個項目最多展開成 maxDepth 層，2 萬個項目就可能變成 60 萬列、上百 MB 的 HTML
+    static let maxNodes = 40_000
 
     // MARK: 小工具
 
     @inline(__always) static func u16(_ b: [UInt8], _ o: Int) -> Int { o + 1 < b.count ? Int(b[o]) | Int(b[o + 1]) << 8 : 0 }
     @inline(__always) static func u32(_ b: [UInt8], _ o: Int) -> Int64 { o + 3 < b.count ? Int64(u16(b, o)) | Int64(u16(b, o + 2)) << 16 : 0 }
-    @inline(__always) static func u64(_ b: [UInt8], _ o: Int) -> Int64 { u32(b, o) | u32(b, o + 4) << 32 }
+    /// 高 32 位元左移可能溢位成負數（ZIP64 可帶 0xFFFFFFFFFFFFFFFF），負值會讓之後的 UInt64()／read 直接中止程式，
+    /// 所以超出 Int64 可表示範圍時一律回 0 當成「無效」。
+    @inline(__always) static func u64(_ b: [UInt8], _ o: Int) -> Int64 {
+        let lo = UInt64(bitPattern: u32(b, o)), hi = UInt64(bitPattern: u32(b, o + 4))
+        let v = lo & 0xFFFF_FFFF | (hi & 0xFFFF_FFFF) << 32
+        return v <= UInt64(Int64.max) ? Int64(v) : 0
+    }
 
     static func read(_ fh: FileHandle, at offset: UInt64, count: Int) -> [UInt8] {
         do {
@@ -120,7 +130,7 @@ enum QSArchive {
                     var q = d
                     if usize == 0xFFFF_FFFF && q + 8 <= d + len { usize = u64(cd, q); q += 8 }
                     if csize == 0xFFFF_FFFF && q + 8 <= d + len { csize = u64(cd, q); q += 8 }
-                } else if id == 0x5455 && len >= 5 && cd[d] & 1 == 1 {
+                } else if id == 0x5455 && len >= 5 && d < cd.count && cd[d] & 1 == 1 {
                     modified = Date(timeIntervalSince1970: TimeInterval(u32(cd, d + 1)))
                 } else if id == 0x7075 && len > 5 && d + len <= cd.count {
                     name = String(decoding: cd[(d + 5)..<(d + len)], as: UTF8.self)
@@ -189,10 +199,16 @@ enum QSArchive {
         }
 
         private static func octal(_ h: [UInt8], _ a: Int, _ len: Int) -> Int64 {
-            if h[a] & 0x80 != 0 {   // base-256
-                var v: Int64 = 0
-                for i in (a + 1)..<(a + len) { v = v << 8 | Int64(h[i]) }
-                return v
+            if h[a] & 0x80 != 0 {   // base-256（GNU 擴充）
+                // 0x40 是負號：大小與時間都不該是負的，當作 0；太大的值設上限，後面「大小＋補齊」才不會溢位
+                if h[a] & 0x40 != 0 { return 0 }
+                let cap: Int64 = 1 << 50
+                var v = Int64(h[a] & 0x3F)
+                for i in (a + 1)..<(a + len) {
+                    if v > cap { return cap }
+                    v = v << 8 | Int64(h[i])
+                }
+                return min(v, cap)
             }
             var v: Int64 = 0
             for i in a..<(a + len) {
@@ -264,13 +280,17 @@ enum QSArchive {
             while i < buf.count {
                 var j = i
                 while j < buf.count && buf[j] != 32 { j += 1 }
-                guard let len = Int(String(decoding: buf[i..<j], as: UTF8.self)), len > 0, i + len <= buf.count else { break }
+                // len 必須大到足以容納「長度欄＋空格＋結尾換行」，否則下面的範圍會反向
+                guard let len = Int(String(decoding: buf[i..<j], as: UTF8.self)), len > 0, len <= buf.count - i,
+                      j < buf.count, len - 1 >= j + 1 - i else { break }
                 let record = String(decoding: buf[(j + 1)..<(i + len - 1)], as: UTF8.self)
                 if let eq = record.firstIndex(of: "=") {
                     let key = String(record[..<eq]), value = String(record[record.index(after: eq)...])
                     switch key {
                     case "path": paxPath = value
-                    case "size": paxSize = Int64(value)
+                    case "size":
+                        // 上限避免後面「大小＋補齊」溢位
+                        if let v = Int64(value), v >= 0, v <= 1 << 50 { paxSize = v }
                     case "mtime": paxMtime = Double(value)
                     default: break
                     }
@@ -414,16 +434,30 @@ enum QSArchiveView {
         let root = Node(name: "", isDir: true)
         var folders = 0, files = 0
         var totalSize: Int64 = 0, totalCompressed: Int64 = 0
+        // 標頭裡的大小不可信（ZIP64 可以填到 Int64.max），直接相加會溢位讓預覽擴充當掉；溢位就停在最大值
+        func add(_ a: inout Int64, _ b: Int64) {
+            let r = a.addingReportingOverflow(b)
+            a = r.overflow ? .max : r.partialValue
+        }
         var encrypted = false
-        for e in listing.entries {
-            let parts = e.path.split(separator: "/").map(String.init)
+        var nodeCount = 0, nodesLimited = false
+        entries: for e in listing.entries {
+            var parts = e.path.split(separator: "/").map(String.init)
             guard !parts.isEmpty else { continue }
+            // 壓縮檔標頭可以帶上萬層路徑；aggregate／emit 是遞迴的，而空白鍵預覽擴充的堆疊只有 512KB。
+            // 超過上限就把剩下的層級壓成一個名字，樹狀結構仍然看得懂。
+            if parts.count > QSArchive.maxDepth {
+                let tail = parts[(QSArchive.maxDepth - 1)...].joined(separator: "/")
+                parts = Array(parts[..<(QSArchive.maxDepth - 1)]) + [tail]
+            }
             var node = root
             for (i, part) in parts.enumerated() {
                 let last = i == parts.count - 1
                 if let child = node.children[part] {
                     node = child
                 } else {
+                    guard nodeCount < QSArchive.maxNodes else { nodesLimited = true; break entries }
+                    nodeCount += 1
                     let child = Node(name: part, isDir: !last || e.isDir)
                     if child.isDir { folders += 1 }
                     node.children[part] = child
@@ -435,8 +469,8 @@ enum QSArchiveView {
                 }
             }
             if !e.isDir {
-                totalSize += e.size ?? 0
-                totalCompressed += e.compressedSize ?? 0
+                add(&totalSize, e.size ?? 0)
+                add(&totalCompressed, e.compressedSize ?? 0)
             }
             encrypted = encrypted || e.encrypted
         }
@@ -449,7 +483,7 @@ enum QSArchiveView {
             }
             for c in n.children.values {
                 aggregate(c)
-                n.size += c.size; n.compressed += c.compressed
+                add(&n.size, c.size); add(&n.compressed, c.compressed)
                 n.hasCompressed = n.hasCompressed || c.hasCompressed
             }
         }
@@ -519,6 +553,7 @@ enum QSArchiveView {
         page.chips += extraChips
         if encrypted { page.chips.append(QSChip("含加密檔案", .warn)) }
         if listing.truncated { page.notices.append(QSNotice("項目太多，只列出前 \(QSFormat.number(QSArchive.maxEntries)) 個", warn: true)) }
+        if nodesLimited { page.notices.append(QSNotice("資料夾層級太多，只列出前 \(QSFormat.number(QSArchive.maxNodes)) 列", warn: true)) }
         if listing.hiddenMacMetadata > 0 { page.chips.append(QSChip("已隱藏 \(listing.hiddenMacMetadata) 個 macOS 中繼資料")) }
         if let c = listing.comment, !c.isEmpty { page.notices.append(QSNotice("註解：\(c)")) }
         if listing.entries.isEmpty { html = "<div class=\"empty\">壓縮檔是空的</div>" }
