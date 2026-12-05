@@ -32,6 +32,8 @@ scripts/uninstall.sh
 | `App/Tools/Office/` 的 PDF 轉 Word／Excel（表格、版面） | `pdf-table-check`（框線／合併儲存格／無框線／防誤判，指令見 README「開發測試」） |
 | 單一工具或轉換 | `qs-tool` 不開介面執行，檢查輸出檔 |
 | `App/Converter/` | `qs-convert --list` / `--backends` / 實際轉一個檔 |
+| `CVProcess`（外部指令執行器，28 處共用） | `process-check`（逾時、取消、SIGKILL、孫程序佔住管線、取消時整個 process group 一起終止） |
+| 不確定影響範圍、交付前 | `scripts/check.sh`（全部檢查；`--app` 加 xcodebuild；`--no-gui` 跳過需要視窗的檢查，CI 用） |
 | `Core/` 預覽渲染 | `qs-render <檔案> <輸出資料夾>`，用瀏覽器看產出的 HTML |
 | UI、`App/Shell/`、整體 | `xcodebuild -scheme QUICK_SEEMD -configuration Debug build` |
 
@@ -72,7 +74,7 @@ Tools/                  CLI 檢查工具
 
 ### 兩套重複實作（已知技術債）
 
-- **行程執行器**：`CVProcess`（Converter 用，無逾時、SIGTERM only）vs `OTProcess`（Office 用，有逾時、會升級 SIGKILL）。`OTProcess` 各方面都比較正確。
+- **行程執行器**：`CVProcess`（Converter 用，可選逾時、取消／逾時對整個 process group 先 SIGTERM 再 SIGKILL（孫程序一起結束）、事件式讀取管線，可逐行回呼）vs `OTProcess`（Office 用，輸出寫暫存檔、輪詢等待）。兩者取消／逾時都對整個 process group 送訊號；Converter 不能反過來依賴 Office 的 `OT*`（qs-tool／pdf-edit-check 不編 Office）。
 - **LibreOffice 驅動**：`CVExternalTools.sofficeArguments` vs `OTLibreOffice.arguments`，兩者在 `--nolockcheck`、profile URL 編碼、逾時上都不一致，Converter 那份比較差。
 
 改到這些區域時，優先往 `OT*` 的做法收斂，不要再加第三套。

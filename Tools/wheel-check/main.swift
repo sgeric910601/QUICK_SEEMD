@@ -66,4 +66,25 @@ MainActor.assumeIsolated {
         if !ok { failures += 1 }
     }
 }
+// 切換輪盤時的展開起點：10 格停在第 5 格（正下方），換到 6 格要從第 3 格（正下方）開始，不是第 5 格（左上）
+do {
+    let angle = 5.0 * 360 / 10
+    let cases = [(WheelModel.nearestIndex(angle: angle, count: 6), 3), (WheelModel.nearestIndex(angle: 0, count: 7), 0),
+                 (WheelModel.nearestIndex(angle: 350, count: 10), 0), (WheelModel.nearestIndex(angle: 90, count: 1), 0)]
+    let ok = cases.allSatisfy { $0.0 == $0.1 }
+    print(ok ? "  ✓ 切換輪盤時依角度換算展開起點" : "  ✗ 展開起點換算錯誤（\(cases)）")
+    if !ok { failures += 1 }
+}
+// 工具輪盤只放得下 9 格且照清單順序截斷：新加的 PDF 工具不能被擠掉
+MainActor.assumeIsolated {
+    let pdf = FileManager.default.temporaryDirectory.appendingPathComponent("wheel-check-\(getpid()).pdf")
+    FileManager.default.createFile(atPath: pdf.path, contents: Data("%PDF-1.4\n".utf8))
+    defer { try? FileManager.default.removeItem(at: pdf) }
+    let ids = WheelCatalog.segments(for: [pdf], mode: .tools).map(\.id)
+    let wanted = ["pdf.tables-csv", "pdf.repair-pdf", "pdf.nup-two"]
+    let missing = wanted.filter { !ids.contains($0) }
+    print(missing.isEmpty ? "  ✓ 單一 PDF 的工具輪盤有擷取表格、修復、拼版（共 \(ids.count) 格）"
+                          : "  ✗ 單一 PDF 的工具輪盤缺 \(missing)（目前：\(ids)）")
+    if !missing.isEmpty { failures += 1 }
+}
 print(failures == 0 ? "\n全部通過" : "\n\(failures) 項失敗"); exit(failures == 0 ? 0 : 1)

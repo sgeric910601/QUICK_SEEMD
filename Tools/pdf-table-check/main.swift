@@ -4,7 +4,7 @@ import Foundation
 import PDFKit
 
 // 「PDF 轉 Word／Excel 的表格」自我檢查：產生有框線、有合併儲存格、無框線的測試 PDF（全部是虛構資料），
-// 轉成 Word 後拆開 docx 檢查表格的列、欄、合併與文字。
+// 轉成 Word 後拆開 docx 檢查表格的列、欄、合併與文字；另外檢查文字擷取的排版與 HTML 的編碼判斷。
 // 編譯方式見 README「開發測試」。
 
 setvbuf(stdout, nil, _IOLBF, 0)
@@ -357,6 +357,74 @@ do {
     // 同一行的兩段字，右邊那段的 minY 稍微小一點；第二行在下面
     let order = OTLayout.readingOrder([line("右", 60, 100), line("左", 10, 100.2), line("下一行", 10, 112)]).map(\.text)
     check(order == ["左", "右", "下一行"], "同一行由左而右、再換下一行（\(order.joined(separator: " ")))")
+}
+
+// MARK: 8. 文字擷取的排版
+
+print("8. 文字擷取：邊緣字、段落、字距")
+do {
+    /// 一頁只有文字：每項是（文字, x, y, 字級）
+    func textPDF(_ name: String, _ items: [(String, CGFloat, CGFloat, CGFloat)]) -> PDFPage {
+        var media = CGRect(x: 0, y: 0, width: 595, height: 842)
+        let url = work.appendingPathComponent("\(name).pdf")
+        let ctx = CGContext(url as CFURL, mediaBox: &media, nil)!
+        ctx.beginPage(mediaBox: &media)
+        for (s, x, y, size) in items {
+            let cjk = s.unicodeScalars.contains { $0.value > 0x2E80 }
+            let f = CTFontCreateWithName((cjk ? "PingFangTC-Regular" : "Helvetica") as CFString, size, nil)
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: s, attributes: [.init(kCTFontAttributeName as String): f]))
+            ctx.textMatrix = .identity; ctx.textPosition = CGPoint(x: x, y: y); CTLineDraw(line, ctx)
+        }
+        ctx.endPage(); ctx.closePDF()
+        return PDFDocument(url: url)!.page(at: 0)!
+    }
+    func paragraphs(_ page: PDFPage) throws -> [String] {
+        OTLayout.blocks(try OTPDFText.pageText(page, ocr: false)).compactMap { b in
+            if case .paragraph(let p) = b { return p.runs.map(\.text).joined() } else { return nil }
+        }
+    }
+
+    // 框線表格裡貼著鄰格的中文字不能掉（原本「數量」只剩「數」、「金額」只剩「額」）
+    makeTablePDF(work.appendingPathComponent("edge.pdf"), title: "Edge", cells: plainCells([["品項名稱", "Qty 數量", "金額 Amount"], ["虛構商品甲", "12", "1,200.50"], ["Sample B 乙", "3", "45"]]),
+                 colX: [72, 200, 330, 460], rowY: [760, 730, 700, 670], border: .stroke, after: "end", pad: 6, size: 11)
+    let edge = OTPDFConvert.tableGrid(try OTPDFText.pageText(PDFDocument(url: work.appendingPathComponent("edge.pdf"))!.page(at: 0)!, ocr: false))
+    check(edge.contains { $0.contains("Qty 數量") && $0.contains("金額 Amount") }, "框線表格的邊緣字完整（\(edge.first { $0.contains { $0.hasPrefix("Qty") } } ?? []))")
+
+    // 換行的中文段落比頁面上最寬的行窄：仍要接成一段，不能每行一段
+    let wrapped = ["這是一段虛構的中文內容用來測試換行", "後的段落是否能正確接回同一個段落", "而不會因為頁面下方有比較寬的行就", "每一行都被切成獨立的段落。"]
+    var items = wrapped.enumerated().map { (i, t) in (t, CGFloat(72), CGFloat(760 - i * 16), CGFloat(11)) }
+    items.append(("A much wider fictitious line further down the page that reaches far to the right edge.", 72, 680, 11))
+    let paras = try paragraphs(textPDF("narrow", items))
+    check(paras.first == wrapped.joined(), "較窄的中文段落接成一段（實際 \(paras.count) 段：\(paras.prefix(2))）")
+
+    // 左右齊行的英文字距很寬：接成一般空白，不是 Tab
+    let words = ["Justified", "line", "with", "wide", "gaps"]
+    var x: CGFloat = 72
+    let placed = words.map { w -> (String, CGFloat, CGFloat, CGFloat) in
+        let f = CTFontCreateWithName("Helvetica" as CFString, 10, nil)
+        let width = CTLineGetTypographicBounds(CTLineCreateWithAttributedString(NSAttributedString(string: w, attributes: [.init(kCTFontAttributeName as String): f])), nil, nil, nil)
+        defer { x += CGFloat(width) + 20 }   // 兩個字寬的空隙：超過切段門檻（1.5 個字寬），但仍是同一行的字距
+        return (w, x, 760, 10)
+    }
+    let justified = try paragraphs(textPDF("justified", placed))
+    check(justified.first == words.joined(separator: " "), "寬字距的英文接成空白（實際 \(justified.first.map { $0.debugDescription } ?? "nil")）")
+
+    // PDFKit 在拉開字距的中文之間補的空白要拿掉；中英之間與英文之間的空白保留
+    let spaced = CVPDFConverter.joinCJKSpacing("分 散 對齊 的 中文 and English 字 詞，Apple 蘋果 「引 號」")
+    check(spaced == "分散對齊的中文 and English 字詞，Apple 蘋果「引號」", "中文字之間的多餘空白拿掉（實際 \(spaced)）")
+}
+
+// MARK: 9. HTML 沒寫 <meta charset>
+
+print("9. 沒寫編碼的 UTF-8 HTML")
+do {
+    let html = work.appendingPathComponent("nometa.html")
+    try Data("<!DOCTYPE html><html><head><title>t</title></head><body><h1>虛構標題</h1><p>中文內容 café</p></body></html>".utf8).write(to: html)
+    let dir = work.appendingPathComponent("out-nometa")
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let outs = try await ConversionEngine.convert(html, toFormatID: "txt", options: ConversionOptions(), outputDirectory: dir) { _ in }
+    let text = outs.first.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? ""
+    check(text.contains("虛構標題") && text.contains("中文內容 café"), "當成 UTF-8 讀，不是亂碼（實際 \(text.prefix(30).debugDescription)）")
 }
 
 print(failures == 0 ? "\n全部通過" : "\n\(failures) 項失敗")

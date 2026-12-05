@@ -12,6 +12,9 @@ struct ToolResultView: View {
     @EnvironmentObject var state: AppState
     @State private var appeared = false
 
+    /// 取出的附件可能是惡意檔案（例如 .terminal 會直接執行指令）：只能在 Finder 中顯示，不在這裡開啟
+    private var canOpen: Bool { tool.id != "pdf.attachments" }
+
     private var totalOut: Int64 { outputs.reduce(0) { $0 + ToolFiles.size(of: $1) } }
     private var totalIn: Int64 { inputs.reduce(0) { $0 + ToolFiles.size(of: $1) } }
 
@@ -71,9 +74,11 @@ struct ToolResultView: View {
                         ForEach(outputs.prefix(12), id: \.self) { url in
                             FileCard(url: url, tint: tool.tint)
                                 .frame(width: 176)
-                                .onTapGesture(count: 2) { NSWorkspace.shared.open(url) }
+                                .onTapGesture(count: 2) {
+                                    if canOpen { NSWorkspace.shared.open(url) } else { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                                }
                                 .contextMenu {
-                                    Button("開啟") { NSWorkspace.shared.open(url) }
+                                    if canOpen { Button("開啟") { NSWorkspace.shared.open(url) } }
                                     Button("在 Finder 中顯示") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
                                 }
                         }
@@ -92,7 +97,7 @@ struct ToolResultView: View {
                     }
                     .buttonStyle(ToolPrimaryButtonStyle(tint: tool.tint))
                     .disabled(outputs.isEmpty)
-                    if outputs.count >= 1 && outputs.count <= 5 {
+                    if canOpen && outputs.count >= 1 && outputs.count <= 5 {
                         Button { outputs.forEach { NSWorkspace.shared.open($0) } } label: {
                             Label(outputs.count == 1 ? "開啟檔案" : "全部開啟", systemImage: "arrow.up.forward.app")
                         }

@@ -23,6 +23,8 @@ enum QSSQLite {
             return nil
         }
         defer { sqlite3_close(db) }
+        // 預覽來源不可信：檢視、觸發器裡的 SQL 不能呼叫有副作用的函式（DBCONFIG_DEFENSIVE 是可變參數 C 函式，Swift 呼叫不到）
+        guard sqlite3_exec(db, "PRAGMA trusted_schema=OFF", nil, nil, nil) == SQLITE_OK else { return nil }
 
         // 超過預算就中止目前的查詢（回傳非 0 會讓 sqlite3_step 得到 SQLITE_INTERRUPT）
         let budget = Budget()

@@ -150,8 +150,16 @@ enum CVExternalTools {
 
     /// LibreOffice 參數；使用獨立的設定檔目錄，避免與使用者開著的 LibreOffice 衝突。
     static func sofficeArguments(input: String, outDir: String, formatID: String, profileDir: String) -> [String] {
-        ["-env:UserInstallation=file://" + profileDir, "--headless", "--norestore", "--nologo", "--nodefault",
+        // 設定檔路徑要經 URL 編碼（含空白、中文時直接拼 file:// 會讓 soffice 找錯地方）；旗標與 OTLibreOffice.arguments 一致
+        ["-env:UserInstallation=" + URL(fileURLWithPath: profileDir, isDirectory: true).absoluteString,
+         "--headless", "--invisible", "--norestore", "--nologo", "--nodefault", "--nolockcheck",
          "--convert-to", sofficeFilter(for: formatID), "--outdir", outDir, input]
+    }
+
+    /// 文件類外部工具的逾時：依檔案大小，3～20 分鐘（與 OTLibreOffice 相同）。ffmpeg 轉長影片合法地很久，不套用。
+    static func timeout(for input: URL) -> TimeInterval {
+        let mb = Double((try? input.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) / 1_000_000
+        return min(1200, max(180, 120 + mb * 30))
     }
 
     static func magickArguments(input: String, output: String, options: ConversionOptions, keepFrames: Bool) -> [String] {
@@ -181,7 +189,8 @@ enum CVExternalTools {
             return [out]
         case .pandoc:
             let args = pandocArguments(input: input.path, output: out.path, reader: profile.pandocReader, formatID: format.id)
-            try await CVProcess.runChecked(exe.path, args, toolName: "pandoc", currentDirectory: input.deletingLastPathComponent())
+            try await CVProcess.runChecked(exe.path, args, toolName: "pandoc", currentDirectory: input.deletingLastPathComponent(),
+                                           timeout: timeout(for: input))
             return [out]
         case .libreOffice:
             let scratch = try CVFileNaming.makeScratchDirectory()
@@ -190,7 +199,7 @@ enum CVExternalTools {
             let profileDir = scratch.appendingPathComponent("profile", isDirectory: true)
             try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
             let args = sofficeArguments(input: input.path, outDir: outDir.path, formatID: format.id, profileDir: profileDir.path)
-            try await CVProcess.runChecked(exe.path, args, toolName: "LibreOffice")
+            try await CVProcess.runChecked(exe.path, args, toolName: "LibreOffice", timeout: timeout(for: input))
             let produced = (try? FileManager.default.contentsOfDirectory(at: outDir, includingPropertiesForKeys: nil)) ?? []
             guard let file = produced.first else { throw ConversionError.toolFailed(tool: "LibreOffice", message: "沒有產生輸出檔。") }
             try FileManager.default.moveItem(at: file, to: out)
@@ -198,7 +207,7 @@ enum CVExternalTools {
         case .imageMagick:
             let keepFrames = ["gif", "webp", "tiff"].contains(format.id)
             try await CVProcess.runChecked(exe.path, magickArguments(input: input.path, output: out.path, options: options, keepFrames: keepFrames),
-                                           toolName: "ImageMagick")
+                                           toolName: "ImageMagick", timeout: timeout(for: input))
             return [out]
         case .native:
             throw ConversionError.other("內部錯誤：原生格式不應交給外部引擎。")

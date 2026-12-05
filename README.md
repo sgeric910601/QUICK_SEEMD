@@ -166,6 +166,15 @@ VERSION                 目前版本號（發佈腳本會更新）
 ### 開發測試
 
 ```bash
+# 一次跑完下面所有檢查（依序編譯並執行；不簽章、不安裝）。--app 另外編譯整個 App
+scripts/check.sh
+scripts/check.sh --app
+scripts/check.sh --no-gui   # 跳過需要視窗的檢查（CI 用）
+# 外部指令執行器 CVProcess／OTProcess（逾時、取消、孫程序佔住管線不卡住、取消時孫程序一起終止、LibreOffice 參數）
+xcrun swiftc -O App/Converter/*.swift App/Tools/Framework/*.swift App/Tools/PDF/*.swift App/Tools/Office/*.swift Shared/*.swift Tools/process-check/main.swift -o /tmp/process-check && /tmp/process-check
+```
+
+```bash
 # 不開介面測試工具（例：只編譯 PDF 類）
 echo 'enum HarnessTools { static let tools = PDFToolCatalog.tools }' > /tmp/H.swift
 xcrun swiftc -O App/Converter/*.swift App/Tools/Framework/*.swift App/Tools/PDF/*.swift Shared/*.swift Tools/qs-tool/main.swift /tmp/H.swift -o /tmp/qs-tool

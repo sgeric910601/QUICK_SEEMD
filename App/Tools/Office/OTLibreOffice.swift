@@ -120,18 +120,22 @@ enum OTProcess {
             throw OTEngineError(message: "無法執行 \((executable as NSString).lastPathComponent)：\(error.localizedDescription)")
         }
         let pid = process.processIdentifier
+        // Foundation 讓子程序自成 process group：對整組送訊號，soffice 叫起的 soffice.bin 不會留著佔住設定檔鎖
+        let group = getpgid(pid) == pid || killpg(pid, 0) == 0
+        func signal(_ sig: Int32) { _ = group ? killpg(pid, sig) : kill(pid, sig) }
         let deadline = Date().addingTimeInterval(max(1, timeout))
         func alive() -> Bool { process.isRunning && kill(pid, 0) == 0 }
         var interval: UInt64 = 20_000_000
         while alive() {
             if Task.isCancelled {
-                process.terminate()
+                signal(SIGTERM)
+                DispatchQueue.global().asyncAfter(deadline: .now() + 2) { signal(SIGKILL) }
                 throw ConversionError.cancelled
             }
             if Date() > deadline {
-                process.terminate()
+                signal(SIGTERM)
                 try? await Task.sleep(nanoseconds: 300_000_000)
-                if alive() { kill(pid, SIGKILL) }
+                signal(SIGKILL)
                 throw OTEngineError(message: "\((executable as NSString).lastPathComponent) 執行逾時（超過 \(Int(timeout)) 秒）。")
             }
             try? await Task.sleep(nanoseconds: interval)

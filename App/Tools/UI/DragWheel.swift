@@ -259,10 +259,20 @@ final class WheelModel: ObservableObject {
     @Published var hovered: Int?
     @Published var centerHovered = false
     @Published var appeared = false
+    /// 展開的起點（角度，0° 在正上方）：切換輪盤時從游標原本停的方向往兩側展開，第一次開啟從正上方開始。
+    /// 存角度而不是格子編號：新舊輪盤格數不同，同一個編號會落在不同方向。
+    @Published var originAngle = 0.0
+
+    /// 角度落在 count 格輪盤的哪一格。
+    nonisolated static func nearestIndex(angle: Double, count: Int) -> Int {
+        let n = max(count, 1)
+        return Int((angle / (360 / Double(n))).rounded()) % n
+    }
 
     func configure(files: [URL], mode: DragWheelController.Mode) {
         self.files = files
         self.mode = mode
+        originAngle = hovered.map { Double($0) * 360 / Double(max(segments.count, 1)) } ?? 0
         hovered = nil
         segments = WheelCatalog.segments(for: files, mode: mode)
         // 先畫出收合的狀態，下一個畫面更新才展開，切換輪盤時也會重播一次展開動畫
@@ -389,6 +399,7 @@ private struct SectorShape: Shape {
 
 struct WheelView: View {
     @ObservedObject var model: WheelModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// 每一格的文字區塊都用同一個尺寸，圖示與標題才會對齊在同一圈上。
     /// 文字框是軸對齊的長方形，格子是扇形：九格、十格時斜角的格子四角會跨進隔壁格，
@@ -401,10 +412,18 @@ struct WheelView: View {
         title.replacingOccurrences(of: " (", with: "\n(")
     }
 
-    /// 進場：由中心往外一格一格展開。
-    private func entrance(_ i: Int) -> Animation {
-        .spring(response: 0.38, dampingFraction: 0.72).delay(Double(i) * 0.025)
+    /// 進場：從起點格往兩側錯開展開，最遠的格子最多晚 0.08 秒；總長約 0.2 秒、幾乎不回彈。
+    /// 減少動態效果時只淡入，不縮放、不位移、不錯開。
+    private func entrance(_ i: Int, of n: Int) -> Animation {
+        if reduceMotion { return .easeOut(duration: 0.12) }
+        let d = abs(i - WheelModel.nearestIndex(angle: model.originAngle, count: n))
+        let steps = Double(min(d, n - d)), farthest = Double(max(1, n / 2))
+        return .spring(response: 0.22, dampingFraction: 0.86).delay(steps / farthest * 0.08)
     }
+
+    private var frameAnimation: Animation { reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.22, dampingFraction: 0.86) }
+    /// 減少動態效果時，縮放、旋轉、飛出都停在最終狀態
+    private func grown(_ appeared: Bool) -> Bool { appeared || reduceMotion }
 
     private static let hoverAnimation = Animation.spring(response: 0.24, dampingFraction: 0.68)
 
@@ -417,9 +436,9 @@ struct WheelView: View {
                 .fill(.regularMaterial)
                 .frame(width: WheelModel.outerRadius * 2, height: WheelModel.outerRadius * 2)
                 .shadow(color: .black.opacity(0.28), radius: 18, y: 6)
-                .scaleEffect(appeared ? 1 : 0.8)
+                .scaleEffect(grown(appeared) ? 1 : 0.8)
                 .opacity(appeared ? 1 : 0)
-                .animation(.spring(response: 0.3, dampingFraction: 0.78), value: appeared)
+                .animation(frameAnimation, value: appeared)
 
             ForEach(Array(model.segments.enumerated()), id: \.element.id) { i, seg in
                 let start = Angle.degrees(Double(i) * width - width / 2)
@@ -432,22 +451,22 @@ struct WheelView: View {
                 SectorShape(start: start, end: end, inner: inner, outer: outer)
                     .fill(seg.tint.opacity(hovered ? 1 : 0))
                     .shadow(color: seg.tint.opacity(hovered ? 0.45 : 0), radius: 10)
-                    .scaleEffect(appeared ? 1 : 0.5)
+                    .scaleEffect(grown(appeared) ? 1 : 0.5)
                     .opacity(appeared ? 1 : 0)
-                    .animation(entrance(i), value: appeared)
+                    .animation(entrance(i, of: n), value: appeared)
                     .animation(Self.hoverAnimation, value: hovered)
 
                 SectorShape(start: start, end: end, inner: inner, outer: outer)
                     .stroke(Color.primary.opacity(hovered ? 0.16 : 0.08), lineWidth: hovered ? 1.5 : 1)
-                    .scaleEffect(appeared ? 1 : 0.5)
+                    .scaleEffect(grown(appeared) ? 1 : 0.5)
                     .opacity(appeared ? 1 : 0)
-                    .animation(entrance(i), value: appeared)
+                    .animation(entrance(i, of: n), value: appeared)
                     .animation(Self.hoverAnimation, value: hovered)
 
                 let mid = (Double(i) * width - 90) * .pi / 180
                 let r = (WheelModel.innerRadius + WheelModel.outerRadius) / 2 + 6 + (hovered ? 6 : 0)
                 // 展開前文字收在中心附近，展開時往外飛到自己的位置
-                let radius = appeared ? r : WheelModel.innerRadius * 0.4
+                let radius = grown(appeared) ? r : WheelModel.innerRadius * 0.4
                 VStack(spacing: 4) {
                     Image(systemName: seg.symbol)
                         .font(.system(size: 17, weight: .semibold))
@@ -464,7 +483,7 @@ struct WheelView: View {
                 .foregroundStyle(hovered ? Color.white : (seg.tint == .gray ? Color.secondary : seg.tint))
                 .opacity(appeared ? 1 : 0)
                 .offset(x: cos(mid) * radius, y: sin(mid) * radius)
-                .animation(entrance(i), value: appeared)
+                .animation(entrance(i, of: n), value: appeared)
                 .animation(Self.hoverAnimation, value: hovered)
             }
 
@@ -494,13 +513,13 @@ struct WheelView: View {
                 .shadow(color: .black.opacity(0.12), radius: 4)
                 .scaleEffect(model.centerHovered ? 1.06 : 1)
                 .animation(Self.hoverAnimation, value: model.centerHovered)
-                .scaleEffect(appeared ? 1 : 0.65)
+                .scaleEffect(grown(appeared) ? 1 : 0.65)
                 .opacity(appeared ? 1 : 0)
-                .animation(.spring(response: 0.32, dampingFraction: 0.74), value: appeared)
+                .animation(frameAnimation, value: appeared)
         }
         .frame(width: WheelModel.diameter + 40, height: WheelModel.diameter + 40)
-        .rotationEffect(.degrees(appeared ? 0 : -6))
-        .animation(.spring(response: 0.4, dampingFraction: 0.8), value: appeared)
+        .rotationEffect(.degrees(grown(appeared) ? 0 : -6))
+        .animation(frameAnimation, value: appeared)
     }
 }
 

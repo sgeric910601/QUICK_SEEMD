@@ -150,6 +150,11 @@ enum PTAttachments {
         var name = raw.replacingOccurrences(of: "\\", with: "/").components(separatedBy: "/").last ?? ""
         // 控制字元、不合法字元，以及格式字元（例如 U+202E 會讓副檔名看起來是別的）
         name = String(name.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F && $0.properties.generalCategory != .format && !"<>:\"|?*".unicodeScalars.contains($0) })
+        // 全形、em space 這類空白換成一般空白再合併：「報價.pdf\u{2003}\u{2003}.terminal」不能把真正的副檔名藏在一長段空白後面
+        name = String(String.UnicodeScalarView(name.unicodeScalars.map {
+            [.spaceSeparator, .lineSeparator, .paragraphSeparator].contains($0.properties.generalCategory) ? " " : $0
+        }))
+        while name.contains("  ") { name = name.replacingOccurrences(of: "  ", with: " ") }
         name = name.trimmingCharacters(in: CharacterSet(charactersIn: ". ").union(.whitespacesAndNewlines))
         if name.isEmpty { name = "附件\(index + 1)" }
         // 檔名上限是 255 個位元組（中文一個字 3 位元組），留空間給前綴
@@ -208,7 +213,14 @@ final class PTAttachmentsSession: PTSession {
                     if !used.insert(name.lowercased()).inserted { name = "\(i + 1)-\(name)" }
                     let tmp = dir.appendingPathComponent("a-\(i)")
                     try item.data.write(to: tmp)
-                    let out = try context.deliver(tmp, as: "\(CVFileNaming.baseName(of: file))-附件-\(name)", for: file)
+                    // 整個檔名不能超過 255 位元組（加編號留餘地）：原檔名太長就截短原檔名那段
+                    var base = ""
+                    let room = 240 - "-附件-".utf8.count - name.utf8.count
+                    for ch in CVFileNaming.baseName(of: file) {
+                        guard base.utf8.count + String(ch).utf8.count <= room else { break }
+                        base.append(ch)
+                    }
+                    let out = try context.deliver(tmp, as: "\(base)-附件-\(name)", for: file)
                     PTAttachments.quarantine(out)
                     outputs.append(out)
                 }

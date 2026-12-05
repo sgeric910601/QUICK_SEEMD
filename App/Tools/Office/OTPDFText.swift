@@ -79,7 +79,7 @@ enum OTPDFText {
                 out.append(scalar)
             }
         }
-        return changed ? String(out) : s
+        return CVPDFConverter.joinCJKSpacing(changed ? String(out) : s)
     }
 
     /// 康熙部首（U+2F00–U+2FD5）→ 對應的統一漢字。
@@ -186,17 +186,19 @@ enum OTPDFText {
     /// PDFKit 把同一條基線上的字當成一行：沒有畫框線的表格整列會黏成一行。
     /// 這裡用內容串流裡每個字的精確位置，在字與字之間的空隙超過約 1.5 個字寬、或有垂直框線穿過的地方把一行切開。
     /// 只處理沒有旋轉的頁面（旋轉頁維持 PDFKit 的分法）。
-    private static func pieces(of line: PDFSelection, on page: PDFPage, scan: PTPageScan?, sortedBoxes: [CGRect]) -> [PDFSelection] {
-        guard let scan, page.rotation % 360 == 0, !sortedBoxes.isEmpty else { return [line] }
+    /// 回傳每段的選取與字形範圍（頁面座標；沒切開時是 nil，用選取本身的範圍）。
+    private static func pieces(of line: PDFSelection, on page: PDFPage, scan: PTPageScan?, sortedBoxes: [CGRect]) -> [(PDFSelection, CGRect?)] {
+        let whole = [(line, CGRect?.none)]
+        guard let scan, page.rotation % 360 == 0, !sortedBoxes.isEmpty else { return whole }
         let lb = line.bounds(for: page)
-        guard lb.width > 0, lb.height > 0 else { return [line] }
+        guard lb.width > 0, lb.height > 0 else { return whole }
         // sortedBoxes 依 midY 由小到大：用二分搜尋找出這一行高度範圍內的字，不必每一行都掃過整頁的字
         var lo = 0, hi = sortedBoxes.count
         while lo < hi { let mid = (lo + hi) / 2; if sortedBoxes[mid].midY < lb.minY { lo = mid + 1 } else { hi = mid } }
         var end = lo
         while end < sortedBoxes.count, sortedBoxes[end].midY <= lb.maxY { end += 1 }
         let boxes = sortedBoxes[lo..<end].filter { $0.midX >= lb.minX - 1 && $0.midX <= lb.maxX + 1 }.sorted { $0.minX < $1.minX }
-        guard boxes.count >= 3 else { return [line] }
+        guard boxes.count >= 3 else { return whole }
         let em = max(4, (boxes.map(\.height).sorted()[boxes.count / 2]) / 1.05)
         let verticals = scan.gridV.prefix(5000).filter { $0.y0 - 1 <= lb.midY && lb.midY <= $0.y1 + 1 }.map(\.x)
         var groups: [[CGRect]] = [[boxes[0]]]
@@ -211,12 +213,17 @@ enum OTPDFText {
                 reach = max(reach, b.maxX)
             }
         }
-        guard groups.count > 1 else { return [line] }
-        var out: [PDFSelection] = []
-        for g in groups {
-            let rect = g.dropFirst().reduce(g[0]) { $0.union($1) }.insetBy(dx: 0.3, dy: rectInset(lb.height))
-            guard let s = page.selection(for: rect) else { return [line] }
-            out.append(s)
+        guard groups.count > 1 else { return whole }
+        var out: [(PDFSelection, CGRect?)] = []
+        let spans = groups.map { g in g.dropFirst().reduce(g[0]) { $0.union($1) } }
+        for (k, span) in spans.enumerated() {
+            // 選取範圍放到與鄰段空隙的中點：PDFKit 會把貼著空隙的字（例如「數量」的「量」）的字框拉長到空隙裡，只框字形會漏掉。
+            // 這樣選到的範圍會蓋住空隙，所以這一段的位置改用字形範圍，各段之間才保有空隙、不會又被併成同一格
+            let left = k == 0 ? min(lb.minX, span.minX) : (spans[k - 1].maxX + span.minX) / 2
+            let right = k == spans.count - 1 ? max(lb.maxX, span.maxX) : (span.maxX + spans[k + 1].minX) / 2
+            let rect = CGRect(x: left, y: span.minY, width: right - left, height: span.height).insetBy(dx: 0, dy: rectInset(lb.height))
+            guard let s = page.selection(for: rect) else { return whole }
+            out.append((s, span))
         }
         return out
     }
@@ -227,15 +234,16 @@ enum OTPDFText {
     static func lines(on page: PDFPage, scan: PTPageScan? = nil) -> [OTTextLine] {
         guard let all = page.selection(for: page.bounds(for: .cropBox)) else { return [] }
         var result: [OTTextLine] = []
-        var selections: [PDFSelection] = []
+        var selections: [(PDFSelection, CGRect?)] = []
         // 字形數量不合理（惡意或雜訊檔）就不做自訂切行，維持 PDFKit 的分法
         let sortedBoxes: [CGRect] = (scan?.glyphs.count ?? Int.max) <= 300_000
             ? (scan?.glyphs.map(\.box).filter { $0.width > 0 }.sorted { $0.midY < $1.midY } ?? []) : []
         for line in all.selectionsByLine() { selections += pieces(of: line, on: page, scan: scan, sortedBoxes: sortedBoxes) }
-        for line in selections {
+        for (line, glyphSpan) in selections {
             let raw = line.string ?? ""
             if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
-            let frame = toDisplay(line.bounds(for: page), page: page)
+            let sb = line.bounds(for: page)
+            let frame = toDisplay(glyphSpan.map { CGRect(x: $0.minX, y: sb.minY, width: $0.width, height: sb.height) } ?? sb, page: page)
             if frame.width <= 0 || frame.height <= 0 { continue }
             var runs: [OTTextRun] = []
             if let attributed = line.attributedString, attributed.length > 0 {
@@ -601,14 +609,17 @@ enum OTLayout {
             var row = block.rows[0]
             var line = row.removeFirst()
             for other in row {
-                line.runs[line.runs.count - 1].text += "\t"
+                // 左右齊行的英文字距可能超過切段門檻：空隙不到三個字寬就當成一般空白
+                line.runs[line.runs.count - 1].text += other.frame.minX - line.frame.maxX < line.size * 3 ? " " : "\t"
                 line.runs += other.runs
                 line.frame = line.frame.union(other.frame)
             }
             if let last = pending.last {
                 let gap = line.frame.minY - last.frame.maxY
                 let sameSize = abs(line.size - last.size) <= max(0.6, last.size * 0.1)
-                let lastEndsEarly = last.frame.maxX < textRight - max(last.size * 4, (textRight - textLeft) * 0.12)
+                // 跟這一段自己的右緣比，不跟整頁最寬的行比：頁面上有更寬的行時，窄的段落才不會每行都斷開
+                let right = max(line.frame.maxX, pending.map(\.frame.maxX).max() ?? 0)
+                let lastEndsEarly = last.frame.maxX < right - max(last.size * 4, (right - textLeft) * 0.12)
                 let startsBullet = line.text.first.map { "•●▪■◆-–*·➢✓□".contains($0) } ?? false
                     || line.text.range(of: #"^(\d{1,2}[\.、)）]|[（(]\d{1,2}[)）]|[一二三四五六七八九十]+、)"#, options: .regularExpression) != nil
                 let indentJump = pending.count > 1 && abs(line.frame.minX - last.frame.minX) > last.size * 2.5
