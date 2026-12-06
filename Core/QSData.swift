@@ -3,6 +3,8 @@ import Foundation
 /// CSV / TSV 解析與表格輸出（固定表頭、固定列號、斑馬紋）。
 enum QSCSV {
     static let maxRows = 2000
+    /// 每列最多顯示的欄數（輸出量是 maxRows × maxColumns 個儲存格）。
+    static let maxColumns = 200
 
     static func detectDelimiter(_ b: [UInt8], ext: String) -> UInt8 {
         if ext == "tsv" || ext == "tab" { return 9 }
@@ -79,9 +81,14 @@ enum QSCSV {
             return page
         }
         let dataRows = rows.dropFirst()
-        let columns = rows.map(\.count).max() ?? 0
+        let allColumns = rows.map(\.count).max() ?? 0
+        // 列數有上限，欄數也要有：否則一行 20 萬個逗號 × 2000 列會產生數 GB 的 HTML。
+        let columns = min(allColumns, maxColumns)
         let delimName = [44: "逗號", 9: "Tab", 59: "分號", 124: "直線 |"][Int(delim)] ?? "?"
-        page.chips = [QSChip("\(QSFormat.number(max(0, total - 1))) 列 × \(columns) 欄"), QSChip("分隔：\(delimName)")]
+        page.chips = [QSChip("\(QSFormat.number(max(0, total - 1))) 列 × \(allColumns) 欄"), QSChip("分隔：\(delimName)")]
+        if allColumns > maxColumns {
+            page.notices.append(QSNotice("只顯示前 \(maxColumns) 欄（共 \(QSFormat.number(allColumns)) 欄）"))
+        }
         if total - 1 > maxRows || truncatedFile {
             page.notices.append(QSNotice("只顯示前 \(QSFormat.number(min(maxRows, dataRows.count))) 列\(truncatedFile ? "（檔案較大，僅讀取開頭部分）" : "")"))
         }

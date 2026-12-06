@@ -5,6 +5,11 @@ import SQLite3
 enum QSSQLite {
     static let rowLimit = 100
     static let tableLimit = 40
+    /// 整份預覽的查詢時間上限（秒）。檢視可以是永遠跑不完的遞迴 CTE，空白鍵預覽不能卡住。
+    static let queryBudget: CFAbsoluteTime = 5
+
+    /// 傳給 SQLite 進度回呼的截止時間。
+    private final class Budget { var deadline: CFAbsoluteTime = 0 }
 
     static func isSQLite(_ head: Data) -> Bool {
         head.count >= 16 && head.prefix(16) == Data("SQLite format 3\0".utf8)
@@ -18,6 +23,18 @@ enum QSSQLite {
             return nil
         }
         defer { sqlite3_close(db) }
+        // 預覽來源不可信：檢視、觸發器裡的 SQL 不能呼叫有副作用的函式（DBCONFIG_DEFENSIVE 是可變參數 C 函式，Swift 呼叫不到）
+        guard sqlite3_exec(db, "PRAGMA trusted_schema=OFF", nil, nil, nil) == SQLITE_OK else { return nil }
+
+        // 超過預算就中止目前的查詢（回傳非 0 會讓 sqlite3_step 得到 SQLITE_INTERRUPT）
+        let budget = Budget()
+        budget.deadline = CFAbsoluteTimeGetCurrent() + queryBudget
+        sqlite3_progress_handler(db, 1000, { ctx in
+            guard let ctx else { return 0 }
+            return CFAbsoluteTimeGetCurrent() > Unmanaged<Budget>.fromOpaque(ctx).takeUnretainedValue().deadline ? 1 : 0
+        }, Unmanaged.passUnretained(budget).toOpaque())
+        // handler 只持有未保留的指標：先清掉 handler，再讓 budget 活到這裡
+        defer { sqlite3_progress_handler(db, 0, nil, nil); withExtendedLifetime(budget) {} }
 
         func query(_ sql: String, _ row: (OpaquePointer) -> Void) -> Bool {
             var stmt: OpaquePointer?
@@ -58,7 +75,10 @@ enum QSSQLite {
         for (i, o) in objects.prefix(tableLimit).enumerated() {
             let q = quoteIdent(o.name)
             var count: Int64 = -1
-            _ = query("SELECT COUNT(*) FROM \(q)") { s in count = sqlite3_column_int64(s, 0) }
+            // 檢視的 COUNT(*) 要把整個查詢跑完（遞迴 CTE 就永遠跑不完），資料表才算
+            if o.type != "view" {
+                _ = query("SELECT COUNT(*) FROM \(q)") { s in count = sqlite3_column_int64(s, 0) }
+            }
             var columns: [(name: String, type: String, pk: Bool)] = []
             _ = query("PRAGMA table_info(\(q))") { s in columns.append((text(s, 1), text(s, 2), sqlite3_column_int(s, 5) > 0)) }
 

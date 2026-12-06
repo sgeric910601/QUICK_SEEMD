@@ -34,10 +34,33 @@ enum PTWriterError: Error {
     case unsupported(String)
 }
 
+/// 拼版：把來源頁以 matrix（頁面座標 → 新頁面座標）放到新頁面上。
+struct PTPlacement {
+    var page: CGPDFPage
+    var matrix: CGAffineTransform
+}
+
 final class PTPDFWriter {
     private enum Item {
-        case page(CGPDFPage, rotation: Int, under: CGPDFPage?, over: CGPDFPage?)
+        case page(PageSpec)
         case blank(CGSize)
+        case sheet(size: CGSize, placements: [PTPlacement], borders: [CGRect])
+    }
+
+    /// 一頁的寫出設定。
+    private struct PageSpec {
+        let page: CGPDFPage
+        let rotation: Int
+        var under: CGPDFPage?
+        var over: CGPDFPage?
+        var contents: Data?
+        var append: CGPDFPage?
+        var dropProperties: Set<String> = []
+        /// 搭配 append：這些 /XObject 資源不寫入新檔（塗白時整張刪除的圖片，不能只是內容不畫、資料還留在檔案裡）
+        var dropXObjects: Set<String> = []
+        var dropLinksIn: [CGRect] = []
+        /// 覆寫裁切框（頁面座標）；nil 沿用原頁
+        var crop: CGRect?
     }
 
     private var items: [Item] = []
@@ -49,6 +72,8 @@ final class PTPDFWriter {
     /// 要沿用來源文件目錄（Catalog）中的哪些項目，例如標記結構、表單、圖層、頁碼標籤。
     var catalogSource: CGPDFDocument?
     var catalogKeys: [String] = []
+    /// 移除所有內嵌附件：目錄 /Names 裡的 /EmbeddedFiles，以及頁面上的檔案附件註解。
+    var dropAttachments = false
     var pageCount: Int { items.count }
 
     /// 輸出包含來源的全部頁面（順序相同）時可沿用的目錄項目。
@@ -58,6 +83,9 @@ final class PTPDFWriter {
     /// 寫出時的進度（0…1）
     var progress: ((Double) -> Void)?
     var isCancelled: () -> Bool = { false }
+    /// 不寫入新檔的串流（以指標為身分）：任何字典、陣列引用到它都寫成 null。
+    /// 塗白刪掉的圖片如果還列在別頁共用的資源字典裡，不排除的話圖片資料仍會被複製進新檔。
+    var excludedStreams: Set<UnsafeRawPointer> = []
 
     // 統計（壓縮用）
     private(set) var imagesRecompressed = 0
@@ -68,12 +96,25 @@ final class PTPDFWriter {
     func retain(_ object: Any) { retained.append(object) }
 
     /// 加入一頁（來自任何已開啟的 PDF）。rotation 為絕對角度；under／over 是要疊在下方／上方的頁面（例如浮水印）。
-    func addPage(_ page: CGPDFPage, rotation: Int? = nil, under: CGPDFPage? = nil, over: CGPDFPage? = nil) {
+    /// contents 不是 nil 時取代原頁面的內容串流（已解碼的資料，例如「編輯 PDF」刪掉原文字後的內容）。
+    /// append 的頁面內容會直接併進這一頁的內容與資源（不包成表單物件），之後仍可再次編輯；不能和 under／over 同時使用。
+    /// dropProperties：搭配 append 使用，這些 /Properties 資源不寫入新檔（例如含有已刪除原文的替代文字）。
+    /// dropLinksIn：和這些範圍重疊的連結註解不寫入（連結網址可能含有被刪除的原文）。
+    func addPage(_ page: CGPDFPage, rotation: Int? = nil, under: CGPDFPage? = nil, over: CGPDFPage? = nil,
+                 contents: Data? = nil, append: CGPDFPage? = nil, dropProperties: Set<String> = [], dropXObjects: Set<String> = [],
+                 dropLinksIn: [CGRect] = [], crop: CGRect? = nil) {
         let r = ((rotation ?? Int(page.rotationAngle)) % 360 + 360) % 360
-        items.append(.page(page, rotation: r - r % 90, under: under, over: over))
+        items.append(.page(PageSpec(page: page, rotation: r - r % 90, under: under, over: over, contents: contents, append: append,
+                                    dropProperties: dropProperties, dropXObjects: dropXObjects, dropLinksIn: dropLinksIn, crop: crop)))
     }
 
     func addBlank(size: CGSize) { items.append(.blank(size)) }
+
+    /// 拼版頁：一張新頁面上放好幾份來源頁（一張紙印多頁、小冊子）。來源頁的內容串流原封不動重用，文字層不會被破壞。
+    /// borders 是要畫細框線的矩形（新頁面座標）。來源頁的連結、書籤不會帶過來。
+    func addSheet(size: CGSize, placements: [PTPlacement], borders: [CGRect] = []) {
+        items.append(.sheet(size: size, placements: placements, borders: borders))
+    }
 
     // MARK: - 寫出狀態
 
@@ -140,20 +181,22 @@ final class PTPDFWriter {
         for item in items {
             let n = reserve()
             newPages.append(n)
-            if case .page(let page, _, _, _) = item, let dict = page.dictionary {
+            if case .page(let spec) = item, let dict = spec.page.dictionary {
                 let key = UnsafeRawPointer(dict.rawValue)
                 if pageNumbers[key] == nil { pageNumbers[key] = n }
             }
         }
         if imagePolicy != nil {
-            for item in items { if case .page(let page, _, _, _) = item { PTImageScanner.scan(page, sizes: &displaySizes, masks: &softMasks) } }
+            for item in items { if case .page(let spec) = item { PTImageScanner.scan(spec.page, sizes: &displaySizes, masks: &softMasks) } }
         }
         for (i, item) in items.enumerated() {
             if isCancelled() { throw ConversionError.cancelled }
             try autoreleasepool {
                 switch item {
-                case .page(let page, let rotation, let under, let over):
-                    try emitPage(page, number: newPages[i], parent: pagesNumber, rotation: rotation, under: under, over: over)
+                case .page(let spec):
+                    try emitPage(spec, number: newPages[i], parent: pagesNumber)
+                case .sheet(let size, let placements, let borders):
+                    try emitSheet(size: size, placements: placements, borders: borders, number: newPages[i], parent: pagesNumber)
                 case .blank(let size):
                     let content = reserve()
                     try emit(content, "<< /Length 0 >>\nstream\n\nendstream")
@@ -169,6 +212,18 @@ final class PTPDFWriter {
         if let source = catalogSource, let sourceCatalog = source.catalog {
             let src = Source(catalog: sourceCatalog)
             for key in catalogKeys {
+                if key == "Names", dropAttachments {
+                    // 名稱樹裡的其他項目（命名目的地等）照舊，只拿掉內嵌檔案
+                    var names: CGPDFDictionaryRef?
+                    if CGPDFDictionaryGetDictionary(sourceCatalog, "Names", &names), let names {
+                        var inline = "<<"
+                        for (k, o) in entries(names) where k != "EmbeddedFiles" {
+                            if let v = try value(o, src) { inline += " /\(name(k)) \(v)" }
+                        }
+                        catalog += " /Names \(inline) >>"
+                    }
+                    continue
+                }
                 var object: CGPDFObjectRef?
                 if CGPDFDictionaryGetObject(sourceCatalog, key, &object), let object, let v = try value(object, src) {
                     catalog += " /\(key) \(v)"
@@ -221,22 +276,34 @@ final class PTPDFWriter {
 
     // MARK: - 頁面
 
-    private func emitPage(_ page: CGPDFPage, number: Int, parent: Int, rotation: Int, under: CGPDFPage?, over: CGPDFPage?) throws {
+    private func emitPage(_ spec: PageSpec, number: Int, parent: Int) throws {
+        let page = spec.page, rotation = spec.rotation, under = spec.under, over = spec.over
+        let override = spec.contents
         guard let dict = page.dictionary else { throw PTWriterError.unsupported("page") }
         let src = Source(catalog: page.document?.catalog)
         let media = page.getBoxRect(.mediaBox)
-        let crop = page.getBoxRect(.cropBox)
+        let crop = spec.crop ?? page.getBoxRect(.cropBox)
         var body = "<< /Type /Page /Parent \(parent) 0 R /MediaBox \(rect(media))"
         if crop != media { body += " /CropBox \(rect(crop))" }
         if rotation != 0 { body += " /Rotate \(rotation)" }
 
-        let skip: Set<String> = ["Type", "Parent", "MediaBox", "CropBox", "Rotate", "Resources", "Contents", "Annots", "B", "Thumb", "PieceInfo"]
+        var skip: Set<String> = ["Type", "Parent", "MediaBox", "CropBox", "Rotate", "Resources", "Contents", "Annots", "B", "Thumb", "PieceInfo"]
+        if dropAttachments { skip.insert("AF") }   // 頁面的關聯檔案（PDF/A-3）也是附件
         for (key, object) in entries(dict) where !skip.contains(key) {
             if let v = try value(object, src) { body += " /\(name(key)) \(v)" }
         }
 
         // 資源（可能繼承自上層 Pages）
         let resources = inherited(dict, "Resources")
+        if let append = spec.append {
+            guard under == nil, over == nil else { throw PTWriterError.unsupported("append with layers") }
+            try emitAppended(page, append, resources: resources, override: override, dropProperties: spec.dropProperties,
+                             dropXObjects: spec.dropXObjects, src: src, into: &body)
+            try emitAnnotations(dict, src, dropLinksIn: spec.dropLinksIn, into: &body)
+            body += " >>"
+            try emit(number, body)
+            return
+        }
         var forms: [(String, Int)] = []
         if let under { forms.append(("PTUnderlay", try emitForm(under))) }
         if let over { forms.append(("PTOverlay", try emitForm(over))) }
@@ -249,7 +316,10 @@ final class PTPDFWriter {
         // 內容
         var contents: [String] = []
         var contentObject: CGPDFObjectRef?
-        if CGPDFDictionaryGetObject(dict, "Contents", &contentObject), let contentObject {
+        if let override {
+            // 取代的內容：原本的內容串流完全不寫入新檔
+            contents.append("\(try emitFlateStream(override)) 0 R")
+        } else if CGPDFDictionaryGetObject(dict, "Contents", &contentObject), let contentObject {
             var stream: CGPDFStreamRef?
             var array: CGPDFArrayRef?
             if CGPDFObjectGetValue(contentObject, .stream, &stream), let stream {
@@ -274,21 +344,117 @@ final class PTPDFWriter {
             contents = list
         }
         body += contents.isEmpty ? "" : " /Contents [\(contents.joined(separator: " "))]"
+        try emitAnnotations(dict, src, dropLinksIn: spec.dropLinksIn, into: &body)
+        body += " >>"
+        try emit(number, body)
+    }
 
-        // 註解：指向不在新文件中的頁面的連結會被移除
+    /// 註解：指向不在新文件中的頁面的連結、和 dropLinksIn 範圍重疊的連結會被移除。
+    private func emitAnnotations(_ dict: CGPDFDictionaryRef, _ src: Source, dropLinksIn: [CGRect], into body: inout String) throws {
         var annots: CGPDFArrayRef?
         if CGPDFDictionaryGetArray(dict, "Annots", &annots), let annots {
             var kept: [String] = []
             for i in 0..<CGPDFArrayGetCount(annots) {
                 var a: CGPDFDictionaryRef?
                 guard CGPDFArrayGetDictionary(annots, i, &a), let a else { continue }
+                if dropAttachments, Self.isFileAttachment(a) { continue }
                 if linkPointsOutside(a, src) { continue }
+                if !dropLinksIn.isEmpty, let r = annotationRect(a), dropLinksIn.contains(where: { $0.intersects(r) }) { continue }
                 kept.append(try dictRef(a, src))
             }
             if !kept.isEmpty { body += " /Annots [\(kept.joined(separator: " "))]" }
         }
-        body += " >>"
-        try emit(number, body)
+    }
+
+    private static func isFileAttachment(_ annotation: CGPDFDictionaryRef) -> Bool {
+        var subtype: UnsafePointer<Int8>?
+        guard CGPDFDictionaryGetName(annotation, "Subtype", &subtype), let subtype else { return false }
+        return String(cString: subtype) == "FileAttachment"
+    }
+
+    private func annotationRect(_ a: CGPDFDictionaryRef) -> CGRect? {
+        var arr: CGPDFArrayRef?
+        guard CGPDFDictionaryGetArray(a, "Rect", &arr), let arr, CGPDFArrayGetCount(arr) == 4 else { return nil }
+        var v = [CGPDFReal](repeating: 0, count: 4)
+        for i in 0..<4 { CGPDFArrayGetNumber(arr, i, &v[i]) }
+        return CGRect(x: min(v[0], v[2]), y: min(v[1], v[3]), width: abs(v[2] - v[0]), height: abs(v[3] - v[1]))
+    }
+
+    /// 寫出一個 FlateDecode 壓縮的串流物件，回傳物件編號。
+    private func emitFlateStream(_ data: Data, dictionary extra: String = "") throws -> Int {
+        let n = reserve()
+        let packed = PTFlate.compress(data)
+        var body = Data("<<\(extra) /Filter /FlateDecode /Length \(packed.count) >>\nstream\n".utf8)
+        body.append(packed)
+        body.append(Data("\nendstream".utf8))
+        try emit(n, body)
+        return n
+    }
+
+    private static let resourceCategories: Set<String> = ["Font", "XObject", "ExtGState", "ColorSpace", "Pattern", "Shading", "Properties"]
+
+    /// 把 extra 頁面的內容接在這一頁之後，資源名稱加上前綴避免和原頁面衝突。
+    private func emitAppended(_ page: CGPDFPage, _ extra: CGPDFPage, resources: CGPDFDictionaryRef?, override: Data?,
+                              dropProperties: Set<String>, dropXObjects: Set<String>, src: Source, into body: inout String) throws {
+        guard let extraDict = extra.dictionary,
+              let base = override ?? PTTextScanner.content(of: page),
+              let extraContent = PTTextScanner.content(of: extra) else { throw PTWriterError.unsupported("append") }
+        let extraResources = inherited(extraDict, "Resources")
+        let prefix = "QS" + String(UUID().uuidString.prefix(6))
+        var names = Set<String>()
+        if let extraResources {
+            for (key, object) in entries(extraResources) where Self.resourceCategories.contains(key) {
+                var d: CGPDFDictionaryRef?
+                if CGPDFObjectGetValue(object, .dictionary, &d), let d { for (k, _) in entries(d) { names.insert(k) } }
+            }
+        }
+        guard let renamed = try? PTContentRewriter.renaming(extraContent, names: names, prefix: prefix) else {
+            throw PTWriterError.unsupported("append content")
+        }
+
+        // 資源：原頁面的全部項目＋新內容的項目（改名後）
+        var categories: [String: [String]] = [:]
+        var others: [(String, String)] = []
+        if let resources {
+            for (key, object) in entries(resources) {
+                var d: CGPDFDictionaryRef?
+                if Self.resourceCategories.contains(key), CGPDFObjectGetValue(object, .dictionary, &d), let d {
+                    for (k, o) in entries(d) where !(key == "Properties" && dropProperties.contains(k)) && !(key == "XObject" && dropXObjects.contains(k)) {
+                        if let v = try value(o, src) { categories[key, default: []].append("/\(name(k)) \(v)") }
+                    }
+                } else if let v = try value(object, src) {
+                    others.append((key, v))
+                }
+            }
+        }
+        if let extraResources {
+            let extraSrc = Source(catalog: nil)
+            for (key, object) in entries(extraResources) where Self.resourceCategories.contains(key) {
+                var d: CGPDFDictionaryRef?
+                guard CGPDFObjectGetValue(object, .dictionary, &d), let d else { continue }
+                for (k, o) in entries(d) { if let v = try value(o, extraSrc) { categories[key, default: []].append("/\(name(prefix + k)) \(v)") } }
+            }
+        }
+        var res = "<<"
+        for (key, v) in others { res += " /\(name(key)) \(v)" }
+        for (key, list) in categories.sorted(by: { $0.key < $1.key }) { res += " /\(key) << \(list.joined(separator: " ")) >>" }
+        res += " >>"
+        body += " /Resources \(res)"
+
+        // 內容：原內容包在 q…Q 裡，避免它留下的繪圖狀態影響新內容。
+        // 原內容的 Q 比 q 多時會吃掉外層的 q，所以先算出需要幾層，結束時再全部還原。
+        var depth = 0, lowest = 0
+        for op in (try? PTContentParser.parse(base)) ?? [] {
+            if op.op == "q" { depth += 1 } else if op.op == "Q" { depth -= 1; lowest = min(lowest, depth) }
+        }
+        let open = 1 - lowest
+        let close = max(0, open + depth)
+        var data = Data(String(repeating: "q\n", count: open).utf8)
+        data.append(base)
+        data.append(Data(("\n" + String(repeating: "Q\n", count: close) + "q\n").utf8))
+        data.append(renamed)
+        data.append(Data("\nQ\n".utf8))
+        body += " /Contents \(try emitFlateStream(data)) 0 R"
     }
 
     private func invoke(_ name: String) throws -> Int {
@@ -298,36 +464,30 @@ final class PTPDFWriter {
         return n
     }
 
-    /// 把另一份 PDF 的一頁包成 Form XObject（浮水印、頁碼、OCR 文字層）。
-    private func emitForm(_ page: CGPDFPage) throws -> Int {
+    private func emitSheet(size: CGSize, placements: [PTPlacement], borders: [CGRect], number: Int, parent: Int) throws {
+        var xobjects: [String] = []
+        var content = ""
+        for (i, p) in placements.enumerated() {
+            let form = try emitForm(p.page, box: p.page.getBoxRect(.cropBox))
+            xobjects.append("/PTN\(i) \(form) 0 R")
+            let m = p.matrix
+            content += "q \(num(m.a)) \(num(m.b)) \(num(m.c)) \(num(m.d)) \(num(m.tx)) \(num(m.ty)) cm /PTN\(i) Do Q\n"
+        }
+        if !borders.isEmpty {
+            content += "q 0.6 G 0.5 w\n" + borders.map { "\(num($0.minX)) \(num($0.minY)) \(num($0.width)) \(num($0.height)) re S" }.joined(separator: "\n") + "\nQ\n"
+        }
+        let contentNumber = try emitFlateStream(Data(content.utf8))
+        try emit(number, "<< /Type /Page /Parent \(parent) 0 R /MediaBox [0 0 \(num(size.width)) \(num(size.height))] /Resources << /XObject << \(xobjects.joined(separator: " ")) >> >> /Contents \(contentNumber) 0 R >>")
+    }
+
+    /// 把另一份 PDF 的一頁包成 Form XObject（浮水印、頁碼、OCR 文字層、拼版）。box 是表單的可見範圍，預設是整個 MediaBox。
+    private func emitForm(_ page: CGPDFPage, box: CGRect? = nil) throws -> Int {
         guard let dict = page.dictionary else { throw PTWriterError.unsupported("overlay") }
         let src = Source(catalog: nil)
-        var data = Data()
-        var contentObject: CGPDFObjectRef?
-        if CGPDFDictionaryGetObject(dict, "Contents", &contentObject), let contentObject {
-            var streams: [CGPDFStreamRef] = []
-            var stream: CGPDFStreamRef?
-            var array: CGPDFArrayRef?
-            if CGPDFObjectGetValue(contentObject, .stream, &stream), let stream { streams = [stream] }
-            else if CGPDFObjectGetValue(contentObject, .array, &array), let array {
-                for i in 0..<CGPDFArrayGetCount(array) { var s: CGPDFStreamRef?; if CGPDFArrayGetStream(array, i, &s), let s { streams.append(s) } }
-            }
-            for s in streams {
-                var format = CGPDFDataFormat.raw
-                guard let d = CGPDFStreamCopyData(s, &format), format == .raw else { throw PTWriterError.unsupported("overlay content") }
-                data.append(d as Data)
-                data.append(0x0A)
-            }
-        }
+        guard let data = PTTextScanner.content(of: page) else { throw PTWriterError.unsupported("overlay content") }
         var resources = "<< >>"
         if let r = inherited(dict, "Resources") { resources = try dictRef(r, src) }
-        let n = reserve()
-        let packed = PTFlate.compress(data)
-        var body = Data("<< /Type /XObject /Subtype /Form /BBox \(rect(page.getBoxRect(.mediaBox))) /Resources \(resources) /Filter /FlateDecode /Length \(packed.count) >>\nstream\n".utf8)
-        body.append(packed)
-        body.append(Data("\nendstream".utf8))
-        try emit(n, body)
-        return n
+        return try emitFlateStream(data, dictionary: " /Type /XObject /Subtype /Form /BBox \(rect(box ?? page.getBoxRect(.mediaBox))) /Resources \(resources)")
     }
 
     private func mergedResources(_ resources: CGPDFDictionaryRef?, adding forms: [(String, Int)], _ src: Source) throws -> Int {
@@ -419,7 +579,7 @@ final class PTPDFWriter {
         case .stream:
             var s: CGPDFStreamRef?
             CGPDFObjectGetValue(object, .stream, &s)
-            guard let s else { return "null" }
+            guard let s, !excludedStreams.contains(UnsafeRawPointer(s.rawValue)) else { return "null" }
             return try streamRef(s, src)
         @unknown default:
             return "null"
@@ -664,7 +824,7 @@ final class PTPDFWriter {
                     else { body += " /Dest [\(pages[p]) 0 R /Fit]" }
                 }
                 if let child = try emitLevel(node.children, parent: numbers[i]) {
-                    body += " /First \(child.first) 0 R /Last \(child.last) 0 R /Count \(node.open ? child.visible : -node.children.count)"
+                    body += " /First \(child.first) 0 R /Last \(child.last) 0 R /Count \(node.open ? child.visible : -child.visible)"
                     if node.open { visible += child.visible }
                 }
                 body += " >>"

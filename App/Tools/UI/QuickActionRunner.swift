@@ -12,6 +12,9 @@ final class QuickActionRunner: ObservableObject {
 
     struct Item: Identifiable {
         enum Status { case waiting, running, done([URL]), failed(String) }
+        var isActive: Bool {
+            switch status { case .waiting, .running: true; case .done, .failed: false }
+        }
         let id = UUID()
         let title: String
         let symbol: String
@@ -21,6 +24,8 @@ final class QuickActionRunner: ObservableObject {
         var status: Status = .waiting
         var progress: Double = 0
         var message = ""
+        /// 進度到 100% 時送出的訊息（工具的總結，例如「已略過 1 個檔案」）；完成後顯示在檔名下面
+        var summary = ""
     }
 
     @Published private(set) var items: [Item] = []
@@ -64,7 +69,7 @@ final class QuickActionRunner: ObservableObject {
         let item = Item(title: title, symbol: symbol, tint: tint, files: files, toolID: toolID)
         jobs[item.id] = job
         items.append(item)
-        if items.count > 6 { items.removeFirst(items.count - 6) }
+        trimFinished()
         QuickActionHUD.shared.show()
         hideWork?.cancel()
         startNext()
@@ -77,9 +82,14 @@ final class QuickActionRunner: ObservableObject {
         item.progress = 1
         item.message = message
         items.append(item)
-        if items.count > 6 { items.removeFirst(items.count - 6) }
+        trimFinished()
         QuickActionHUD.shared.show()
         scheduleHide()
+    }
+
+    /// 面板最多留 6 項，只移除已經結束的；等待中、執行中的移掉就再也不會執行或回報結果。
+    private func trimFinished() {
+        while items.count > 6, let i = items.firstIndex(where: { !$0.isActive }) { items.remove(at: i) }
     }
 
     func cancel(_ id: UUID) {
@@ -104,7 +114,8 @@ final class QuickActionRunner: ObservableObject {
         current = id
         items[index].status = .running
         let context = ToolContext(output: .sameAsSource) { [weak self] p, msg in
-            Task { @MainActor in self?.update(id, progress: p, message: msg) }
+            // 主佇列是先進先出；各自開 Task 不保證順序，舊訊息可能蓋掉新的
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.update(id, progress: p, message: msg) } }
         }
         running = Task.detached(priority: .userInitiated) {
             let status: Item.Status
@@ -113,15 +124,19 @@ final class QuickActionRunner: ObservableObject {
             } catch {
                 status = .failed(Task.isCancelled ? "已取消" : error.localizedDescription)
             }
-            await MainActor.run { QuickActionRunner.shared.finish(id, status) }
+            // 跟進度更新排在同一個佇列，才會在所有更新之後執行
+            DispatchQueue.main.async { MainActor.assumeIsolated { QuickActionRunner.shared.finish(id, status) } }
         }
     }
 
     private func update(_ id: UUID, progress: Double, message: String?) {
-        guard let i = items.firstIndex(where: { $0.id == id }) else { return }
-        defer { QuickActionHUD.shared.position() }
+        // 執行中的那一行高度固定，不用重排面板（每次重排約 4ms，進度訊息一多會拖慢整個佇列）
+        guard let i = items.firstIndex(where: { $0.id == id }), case .running = items[i].status else { return }
         items[i].progress = max(items[i].progress, progress)
-        if let message { items[i].message = message }
+        if let message {
+            items[i].message = message
+            if progress >= 1 { items[i].summary = message }
+        }
     }
 
     private func finish(_ id: UUID, _ status: Item.Status) {
@@ -149,6 +164,8 @@ final class QuickActionRunner: ObservableObject {
         hideWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, !QuickActionHUD.shared.isHovering else { self?.scheduleHide(); return }
+            // 還有工作在跑（例如轉檔途中做了「拷貝路徑」）就不收起，進度與完成訊息才不會不見；工作結束時會再排一次
+            guard !self.items.contains(where: \.isActive) else { return }
             let anyFailed = self.items.contains { if case .failed = $0.status { return true } else { return false } }
             if !anyFailed {
                 QuickActionHUD.shared.hide()
@@ -169,7 +186,7 @@ final class QuickActionHUD {
 
     func show() {
         if panel == nil {
-            let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 120),
+            let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 400, height: 120),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             p.isFloatingPanel = true
             p.level = .floating
@@ -194,7 +211,7 @@ final class QuickActionHUD {
         guard let panel, let screen = NSScreen.main else { return }
         var size = panel.contentView?.intrinsicContentSize ?? .zero
         if size.width < 10 || size.height < 10 || size.width == NSView.noIntrinsicMetric {
-            size = NSSize(width: 360, height: CGFloat(max(QuickActionRunner.shared.items.count, 1)) * 96 + 20)
+            size = NSSize(width: 400, height: CGFloat(min(max(QuickActionRunner.shared.items.count, 1), QuickActionHUDView.maxRows + 1)) * 108 + 20)
         }
         let frame = screen.visibleFrame
         panel.contentView?.layoutSubtreeIfNeeded()
@@ -206,18 +223,47 @@ final class QuickActionHUD {
     func hide() { panel?.orderOut(nil) }
 }
 
-private struct QuickActionHUDView: View {
+struct QuickActionHUDView: View {
     @EnvironmentObject var runner: QuickActionRunner
     var onHover: (Bool) -> Void
 
+    /// 一次丟很多檔案時面板不能長到超出螢幕：最多顯示幾列，其餘收成一行計數
+    static let maxRows = 4
+
+    /// 依「執行中 → 失敗 → 最近完成 → 最早排隊」挑出要顯示的列，其餘只算數量；顯示時維持原本的排隊順序。
+    static func visible(_ items: [QuickActionRunner.Item]) -> (shown: [QuickActionRunner.Item], waiting: Int, done: Int) {
+        func key(_ e: (offset: Int, element: QuickActionRunner.Item)) -> (Int, Int) {
+            switch e.element.status {
+            case .running: (0, 0)
+            case .failed: (1, -e.offset)
+            case .done: (2, -e.offset)
+            case .waiting: (3, e.offset)
+            }
+        }
+        let keep = Set(items.enumerated().sorted { key($0) < key($1) }.prefix(maxRows).map(\.element.id))
+        let hidden = items.filter { !keep.contains($0.id) }
+        func isWaiting(_ i: QuickActionRunner.Item) -> Bool { if case .waiting = i.status { true } else { false } }
+        return (items.filter { keep.contains($0.id) }, hidden.filter(isWaiting).count, hidden.filter { !isWaiting($0) }.count)
+    }
+
     var body: some View {
+        let v = Self.visible(runner.items)
         VStack(spacing: 8) {
-            ForEach(runner.items) { item in
+            ForEach(v.shown) { item in
                 QuickActionRow(item: item)
+            }
+            if v.waiting + v.done > 0 {
+                Text([v.waiting > 0 ? "還有 \(v.waiting) 個排隊中" : nil, v.done > 0 ? "另有 \(v.done) 個已完成" : nil]
+                        .compactMap { $0 }.joined(separator: "・"))
+                    .font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.regularMaterial))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.primary.opacity(0.1)))
             }
         }
         .padding(10)
-        .frame(width: 360)
+        .frame(width: 400)
         .onHover(perform: onHover)
         .onChange(of: runner.items.count) { _, _ in
             DispatchQueue.main.async { QuickActionHUD.shared.position() }
@@ -238,41 +284,44 @@ private struct QuickActionRow: View {
             .frame(width: 34, height: 34)
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
-                    Text(item.title).font(.callout.weight(.semibold)).lineLimit(1)
+                    Text(item.title).font(.body.weight(.semibold)).lineLimit(1)
                     Spacer(minLength: 4)
                     Button { runner.dismiss(item.id) } label: { Image(systemName: "xmark").font(.caption.weight(.bold)) }
                         .buttonStyle(.plain).foregroundStyle(.secondary)
                 }
                 switch item.status {
                 case .waiting:
-                    Text("等待中：\(fileSummary)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text("等待中：\(fileSummary)").font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 case .running:
                     ProgressView(value: item.progress).progressViewStyle(.linear).tint(item.tint)
                     HStack {
-                        Text(item.message.isEmpty ? fileSummary : item.message).lineLimit(1)
+                        Text(item.message.isEmpty ? fileSummary : item.message).lineLimit(1).truncationMode(.middle)
                         Spacer()
                         Button("取消") { runner.cancel(item.id) }.buttonStyle(.plain).foregroundStyle(item.tint)
                     }
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.callout).foregroundStyle(.secondary)
                 case .done(let outputs) where outputs.isEmpty:
                     Label(item.message.isEmpty ? "完成" : item.message, systemImage: "checkmark.circle.fill")
-                        .font(.caption).foregroundStyle(.green).lineLimit(2)
+                        .font(.callout).foregroundStyle(.green).lineLimit(2)
                 case .done(let outputs):
                     Label(outputs.count == 1 ? outputs[0].lastPathComponent : "完成 \(outputs.count) 個檔案", systemImage: "checkmark.circle.fill")
-                        .font(.caption).foregroundStyle(.green).lineLimit(1)
+                        .font(.callout).foregroundStyle(.green).lineLimit(1).truncationMode(.middle)
+                    if !item.summary.isEmpty {
+                        Text(item.summary).font(.caption).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle)
+                    }
                     HStack(spacing: 12) {
                         Button("在 Finder 中顯示") { NSWorkspace.shared.activateFileViewerSelecting(outputs) }
                         if outputs.count <= 3 { Button("開啟") { outputs.forEach { NSWorkspace.shared.open($0) } } }
                     }
-                    .buttonStyle(.plain).font(.caption.weight(.semibold)).foregroundStyle(item.tint)
+                    .buttonStyle(.plain).font(.callout.weight(.semibold)).foregroundStyle(item.tint)
                 case .failed(let reason):
                     Label(reason, systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption).foregroundStyle(.orange).lineLimit(3)
+                        .font(.callout).foregroundStyle(.orange).lineLimit(3)
                     if let toolID = item.toolID, ToolRegistry.tool(id: toolID) != nil {
                         Button("在 QUICK_SEEMD 中調整選項…") {
                             AppState.shared.openFromOutside(toolID: toolID, files: item.files)
                         }
-                        .buttonStyle(.plain).font(.caption.weight(.semibold)).foregroundStyle(item.tint)
+                        .buttonStyle(.plain).font(.callout.weight(.semibold)).foregroundStyle(item.tint)
                     }
                 }
             }

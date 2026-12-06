@@ -22,11 +22,15 @@ enum PTPDF {
             }
         }
         if doc.pageCount == 0 { throw ConversionError.emptyContent("「\(url.lastPathComponent)」沒有任何頁面。") }
-        // 設有權限限制（沒有開啟密碼）的檔案：尊重原作者的限制
+        try refuseRestricted(doc, url)
+        return doc
+    }
+
+    /// 設有權限限制（沒有開啟密碼）的檔案：尊重原作者的限制。
+    static func refuseRestricted(_ doc: PDFDocument, _ url: URL) throws {
         if doc.isEncrypted && doc.permissionsStatus != .owner && doc.accessPermissions.rawValue & 0xFF != 0xFF {
             throw ConversionError.other("「\(url.lastPathComponent)」設有權限限制（禁止修改或複製），請先用「解鎖 PDF」輸入權限密碼。")
         }
-        return doc
     }
 
     /// 文件資訊（寫出用）。
@@ -193,20 +197,24 @@ struct PTPageEntry {
     /// 絕對旋轉角度；nil＝沿用原頁
     var rotation: Int?
     var blankSize: CGSize?
+    /// 覆寫裁切框（頁面座標）；nil＝沿用原頁
+    var crop: CGRect?
 
-    init(doc: PDFDocument, index: Int?, rotation: Int? = nil, blankSize: CGSize? = nil) {
+    init(doc: PDFDocument, index: Int?, rotation: Int? = nil, blankSize: CGSize? = nil, crop: CGRect? = nil) {
         self.doc = doc
         self.index = index
         self.rotation = rotation
         self.blankSize = blankSize
+        self.crop = crop
     }
 }
 
 enum PTAssemble {
     /// 以物件層級複製頁面寫出新 PDF（字型與文字對照完全保留）；遇到無法處理的特殊 PDF 時改用 PDFKit。
     static func write(_ entries: [PTPageEntry], outline: [PTOutlineNode], info: [String: String], to url: URL,
-                      context: ToolContext? = nil, span: ClosedRange<Double> = 0.3...0.95) throws {
+                      context: ToolContext? = nil, span: ClosedRange<Double> = 0.3...0.95, dropAttachments: Bool = false) throws {
         let writer = PTPDFWriter()
+        writer.dropAttachments = dropAttachments
         writer.outline = outline
         writer.info = info
         writer.isCancelled = { Task.isCancelled }
@@ -222,7 +230,7 @@ enum PTAssemble {
             writer.retain(entry.doc)
             if let i = entry.index {
                 guard let ref = entry.doc.page(at: i)?.pageRef else { usable = false; break }
-                writer.addPage(ref, rotation: entry.rotation)
+                writer.addPage(ref, rotation: entry.rotation, crop: entry.crop)
             } else {
                 writer.addBlank(size: entry.blankSize ?? CGSize(width: 595.28, height: 841.89))
             }
@@ -245,6 +253,7 @@ enum PTAssemble {
             if let i = entry.index, let page = entry.doc.page(at: i) {
                 let copy = PTPDF.copy(page)
                 if let r = entry.rotation { copy.rotation = r }
+                if let c = entry.crop { copy.setBounds(c, for: .cropBox) }
                 result.insert(copy, at: result.pageCount)
             } else {
                 result.insert(PTPDF.blankPage(size: entry.blankSize ?? CGSize(width: 595.28, height: 841.89)), at: result.pageCount)

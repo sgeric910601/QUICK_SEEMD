@@ -32,13 +32,26 @@ macOS 的萬用檔案工具：按空白鍵預覽、分類工具箱、右鍵一�
 
 | 分類 | 工具 |
 |---|---|
-| PDF | 合併、拆分、壓縮、PDF 轉圖片、圖片轉 PDF、整理頁面、刪除頁面、旋轉、浮水印、頁碼、加密、解鎖、文字辨識（可搜尋）、PDF 轉文字、HTML 轉 PDF、編輯 PDF 資訊 |
+| PDF | 合併、拆分、壓縮、編輯 PDF（改字、新增文字、塗白）、PDF 轉圖片、圖片轉 PDF、整理頁面、刪除頁面、旋轉、裁切頁面、拼版（一張紙多頁、對折小冊子）、浮水印、頁碼、加密、解鎖、文字辨識（可搜尋）、PDF 轉文字、擷取表格（CSV）、HTML 轉 PDF、編輯 PDF 資訊、編輯書籤、附件（擷取／移除）、修復 PDF |
 | Office 文件 | DOCX／XLSX／PPTX ↔ PDF、文件格式互轉、簡報轉 PNG／JPG |
 | 圖片 | 轉換格式、壓縮、調整大小、裁剪（可拖曳裁切框）、旋轉／翻轉、移除背景、浮水印、模糊臉部、文字辨識、移除相片資訊、放大、製作圖示 |
 | 影音 | 影片轉檔、壓縮、剪輯、轉 GIF、擷取音訊、移除聲音、旋轉、合併、擷取畫面、音訊轉檔 |
 | 其他 | 萬用格式轉換、壓縮檔案、解壓縮、文字編碼轉換、字幕（SRT ↔ VTT）、讀取 QR Code、計算校驗碼 |
 
 每個工具都有附說明的選項卡片，例如壓縮程度、輸出格式、頁碼範圍。完成頁會顯示結果與節省比例，並推薦接著可以用的工具。
+
+### 編輯 PDF
+
+直接在頁面上改字：滑鼠移到文字上會標出可以編輯的範圍（表格會依框線逐格分開），點一下就地修改；也可以新增文字、拖曳框出塗白範圍。存成「原檔名-已編輯.pdf」。
+
+- 被修改或塗白的原文字會從頁面內容中**真正刪除**（含不可見的文字辨識層與替代文字），不是只蓋一塊白色；儲存後會再檢查一次，刪不乾淨就不存檔。
+- 塗白完全蓋住的圖片會整張刪除（含圖片資料與它的替代文字）；只蓋到圖片一部分時不會儲存，因為圖片無法只刪一部分，請把範圍拉大到蓋住整張圖。線條、色塊等向量圖形仍會留在白框底下。
+- 新文字直接寫進頁面內容，之後可以再次編輯。原字型這台 Mac 有安裝就沿用，否則改用外觀最接近的系統字型。
+- 改成較長的文字時，後面的內容不會自動往後排。
+- 暫不支援：Type 3 字型、需要外部對照表的舊式中文編碼（例如 ETen-B5-H）、直排與旋轉的文字、包在表單物件或圖樣（pattern）裡的文字。這些文字會標成「無法編輯」，也無法塗白（避免舊字殘留）。
+- 修改範圍裡有註解或表單欄位時不會儲存（它們的文字另外存放，無法只刪一部分），請先移除。
+- 有刪除文字時，文件的無障礙標記結構（StructTreeRoot）不會沿用，因為裡面的替代文字可能含有原文。
+- 有數位簽章的 PDF，修改後簽章會失效。
 
 ### PDF 文字品質
 
@@ -153,6 +166,15 @@ VERSION                 目前版本號（發佈腳本會更新）
 ### 開發測試
 
 ```bash
+# 一次跑完下面所有檢查（依序編譯並執行；不簽章、不安裝）。--app 另外編譯整個 App
+scripts/check.sh
+scripts/check.sh --app
+scripts/check.sh --no-gui   # 跳過需要視窗的檢查（CI 用）
+# 外部指令執行器 CVProcess／OTProcess（逾時、取消、孫程序佔住管線不卡住、取消時孫程序一起終止、LibreOffice 參數）
+xcrun swiftc -O App/Converter/*.swift App/Tools/Framework/*.swift App/Tools/PDF/*.swift App/Tools/Office/*.swift Shared/*.swift Tools/process-check/main.swift -o /tmp/process-check && /tmp/process-check
+```
+
+```bash
 # 不開介面測試工具（例：只編譯 PDF 類）
 echo 'enum HarnessTools { static let tools = PDFToolCatalog.tools }' > /tmp/H.swift
 xcrun swiftc -O App/Converter/*.swift App/Tools/Framework/*.swift App/Tools/PDF/*.swift Shared/*.swift Tools/qs-tool/main.swift /tmp/H.swift -o /tmp/qs-tool
@@ -163,6 +185,27 @@ xcrun swiftc -O App/Converter/*.swift App/Tools/Framework/*.swift App/Tools/PDF/
 ```bash
 # 用 App 本身在背景執行工具（自動化權限會記在 App 名下）
 open -n -W /Applications/QUICK_SEEMD.app --args --qs-run office.to-pdf --qs-out /tmp/out --qs-result /tmp/r.json --qs-files 報告.docx
+```
+
+```bash
+# 編輯 PDF 的自我檢查（產生測試檔、改字、塗白、再次編輯、像素比對、變造內容）；可再附上自己的 PDF
+xcrun swiftc -O App/Converter/*.swift App/Tools/Framework/*.swift App/Tools/PDF/*.swift Shared/*.swift \
+  Tools/pdf-edit-check/main.swift -o /tmp/pdf-edit-check && /tmp/pdf-edit-check
+# 介面互動檢查（在程式內送出滑鼠、鍵盤事件，不需要輔助使用權限）
+xcrun swiftc -O App/Converter/*.swift App/Tools/Framework/*.swift App/Tools/PDF/*.swift Shared/*.swift \
+  Tools/pdf-edit-ui-check/main.swift -o /tmp/pdf-edit-ui-check && /tmp/pdf-edit-ui-check 含有「1,200」的.pdf
+# PDF 轉 Word／Excel 的表格檢查（有框線、合併儲存格、無框線、瀏覽器風格；全部是自己產生的虛構資料）
+xcrun swiftc -O App/Converter/*.swift App/Tools/Framework/*.swift App/Tools/PDF/*.swift App/Tools/Office/*.swift Shared/*.swift \
+  Tools/pdf-table-check/main.swift -o /tmp/pdf-table-check && /tmp/pdf-table-check
+```
+
+```bash
+# 拖曳輪盤文字不跨出格子、右鍵佇列與通知面板（需要整個 App 的原始碼；先拿掉入口的 @main）
+sed '/^@main/d' App/Shell/AppMain.swift > /tmp/AppMain.swift
+xcrun swiftc -O $(find App -name '*.swift' ! -name AppMain.swift) Core/*.swift Shared/*.swift /tmp/AppMain.swift \
+  Tools/wheel-check/main.swift -o /tmp/wheel-check && /tmp/wheel-check
+xcrun swiftc -O $(find App -name '*.swift' ! -name AppMain.swift) Core/*.swift Shared/*.swift /tmp/AppMain.swift \
+  Tools/runner-check/main.swift -o /tmp/runner-check && /tmp/runner-check
 ```
 
 預覽擴充的記錄：`/usr/bin/log stream --predicate 'subsystem == "dev.quickseemd.preview"'`
