@@ -12,6 +12,9 @@ struct ToolResultView: View {
     @EnvironmentObject var state: AppState
     @State private var appeared = false
 
+    /// 取出的附件可能是惡意檔案（例如 .terminal 會直接執行指令）：只能在 Finder 中顯示，不在這裡開啟
+    private var canOpen: Bool { tool.id != "pdf.attachments" }
+
     private var totalOut: Int64 { outputs.reduce(0) { $0 + ToolFiles.size(of: $1) } }
     private var totalIn: Int64 { inputs.reduce(0) { $0 + ToolFiles.size(of: $1) } }
 
@@ -37,6 +40,8 @@ struct ToolResultView: View {
         return Array(ToolRegistry.tools(accepting: outputs).filter { $0.id != tool.id && $0.customPage == nil }.prefix(8))
     }
 
+    private func rise(_ delay: Double) -> Rise { Rise(appeared: appeared, delay: delay) }
+
     var body: some View {
         ScrollView {
             VStack(spacing: 20) {
@@ -45,6 +50,7 @@ struct ToolResultView: View {
                     .foregroundStyle(.white, .green)
                     .scaleEffect(appeared ? 1 : 0.5)
                     .opacity(appeared ? 1 : 0)
+                    .animation(Motion.celebrate, value: appeared)
                     .padding(.top, 10)
                 Text(outputs.isEmpty ? "完成！" : (outputs.count == 1 ? "檔案已經準備好了！" : "\(outputs.count) 個檔案已經準備好了！"))
                     .font(.system(size: 30, weight: .heavy))
@@ -65,20 +71,24 @@ struct ToolResultView: View {
                         Text("儲存在「\(dir.lastPathComponent)」資料夾").font(.callout).foregroundStyle(.secondary)
                     }
                 }
+                .modifier(rise(0.05))
 
                 if !outputs.isEmpty {
                     FlowLayout(spacing: 16, centered: true) {
                         ForEach(outputs.prefix(12), id: \.self) { url in
                             FileCard(url: url, tint: tool.tint)
                                 .frame(width: 176)
-                                .onTapGesture(count: 2) { NSWorkspace.shared.open(url) }
+                                .onTapGesture(count: 2) {
+                                    if canOpen { NSWorkspace.shared.open(url) } else { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                                }
                                 .contextMenu {
-                                    Button("開啟") { NSWorkspace.shared.open(url) }
+                                    if canOpen { Button("開啟") { NSWorkspace.shared.open(url) } }
                                     Button("在 Finder 中顯示") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
                                 }
                         }
                     }
                     .frame(maxWidth: 820)
+                    .modifier(rise(0.1))
                     if outputs.count > 12 {
                         Text("還有 \(outputs.count - 12) 個檔案").foregroundStyle(.secondary)
                     }
@@ -92,7 +102,7 @@ struct ToolResultView: View {
                     }
                     .buttonStyle(ToolPrimaryButtonStyle(tint: tool.tint))
                     .disabled(outputs.isEmpty)
-                    if outputs.count >= 1 && outputs.count <= 5 {
+                    if canOpen && outputs.count >= 1 && outputs.count <= 5 {
                         Button { outputs.forEach { NSWorkspace.shared.open($0) } } label: {
                             Label(outputs.count == 1 ? "開啟檔案" : "全部開啟", systemImage: "arrow.up.forward.app")
                         }
@@ -129,12 +139,26 @@ struct ToolResultView: View {
                         .frame(maxWidth: 720)
                     }
                     .padding(.top, 14)
+                    .modifier(rise(0.15))
                 }
             }
             .padding(36)
             .frame(maxWidth: .infinity)
         }
         .background(HubBackground(tint: .green))
-        .onAppear { withAnimation(.spring(response: 0.45, dampingFraction: 0.6)) { appeared = true } }
+        .onAppear { appeared = true }
+    }
+}
+
+/// 完成頁各區塊依序淡入上移；按鈕不延後，出現就能按。
+private struct Rise: ViewModifier {
+    let appeared: Bool
+    let delay: Double
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(appeared ? 1 : 0)
+            .offset(y: appeared ? 0 : 10)
+            .animation(Motion.page.delay(delay), value: appeared)
     }
 }

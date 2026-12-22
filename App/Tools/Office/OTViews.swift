@@ -12,7 +12,7 @@ struct OTEngineCards: View {
         VStack(spacing: 8) {
             ForEach(states) { state in
                 let selected = state.engine == selection && state.available
-                Button { if state.available { selection = state.engine } } label: {
+                Button { if state.available { withAnimation(Motion.page) { selection = state.engine } } } label: {
                     HStack(alignment: .center, spacing: 12) {
                         Image(systemName: state.engine.symbol)
                             .font(.system(size: 16, weight: .medium))
@@ -47,7 +47,7 @@ struct OTEngineCards: View {
                     .opacity(state.available ? 1 : 0.5)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressScaleStyle())
                 .disabled(!state.available)
                 .help(state.available ? state.detail : "\(state.engine.title)：\(state.reason ?? "無法使用")")
             }

@@ -100,7 +100,7 @@ struct ITPositionPicker: View {
 
     private func cell(_ p: ITPosition) -> some View {
         let selected = p == position
-        return Button { position = p } label: {
+        return Button { withAnimation(Motion.page) { position = p } } label: {
             RoundedRectangle(cornerRadius: 5, style: .continuous)
                 .fill(selected ? tint : Color(nsColor: .controlBackgroundColor))
                 .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous)
@@ -109,7 +109,7 @@ struct ITPositionPicker: View {
                 .frame(width: 38, height: 26)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressScaleStyle())
         .help(p.title)
         .accessibilityLabel(p.title)
     }

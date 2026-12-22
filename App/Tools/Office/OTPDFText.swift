@@ -37,11 +37,25 @@ struct OTTextLine: Sendable {
     }
 }
 
+/// 一條表格框線（顯示座標：左上原點）。垂直線：pos＝x、from…to＝y 範圍；水平線：pos＝y、from…to＝x 範圍。
+struct OTRuling: Sendable {
+    var pos: CGFloat
+    var from: CGFloat
+    var to: CGFloat
+}
+
+struct OTRulings: Sendable {
+    var vertical: [OTRuling] = []
+    var horizontal: [OTRuling] = []
+    var isEmpty: Bool { vertical.isEmpty && horizontal.isEmpty }
+}
+
 /// 一頁的文字內容。
 struct OTPageText: Sendable {
     var size: CGSize
     var lines: [OTTextLine]
     var usedOCR = false
+    var rulings = OTRulings()
 }
 
 enum OTPDFText {
@@ -65,7 +79,7 @@ enum OTPDFText {
                 out.append(scalar)
             }
         }
-        return changed ? String(out) : s
+        return CVPDFConverter.joinCJKSpacing(changed ? String(out) : s)
     }
 
     /// 康熙部首（U+2F00–U+2FD5）→ 對應的統一漢字。
@@ -149,14 +163,87 @@ enum OTPDFText {
 
     // MARK: 文字層
 
-    /// 依 PDFKit 的分行取出文字行（含字型資訊）。
-    static func lines(on page: PDFPage) -> [OTTextLine] {
+    /// 內容串流的掃描結果（字的精確位置與表格框線）。解析不了就是 nil，之後都當作沒有框線、不另外切行。
+    static func layoutScan(on page: PDFPage) -> PTPageScan? {
+        guard let cg = page.pageRef else { return nil }
+        return try? PTTextScanner.scan(cg)
+    }
+
+    /// 這一頁的表格框線（顯示座標）。
+    static func rulings(from scan: PTPageScan?, page: PDFPage) -> OTRulings {
+        guard let scan else { return OTRulings() }
+        var out = OTRulings()
+        func add(_ rect: CGRect) {
+            let r = toDisplay(rect, page: page)
+            if r.width <= r.height { out.vertical.append(OTRuling(pos: r.midX, from: r.minY, to: r.maxY)) }
+            else { out.horizontal.append(OTRuling(pos: r.midY, from: r.minX, to: r.maxX)) }
+        }
+        for v in scan.gridV { add(CGRect(x: v.x, y: v.y0, width: 0, height: v.y1 - v.y0)) }
+        for h in scan.gridH { add(CGRect(x: h.x0, y: h.y, width: h.x1 - h.x0, height: 0)) }
+        return out
+    }
+
+    /// PDFKit 把同一條基線上的字當成一行：沒有畫框線的表格整列會黏成一行。
+    /// 這裡用內容串流裡每個字的精確位置，在字與字之間的空隙超過約 1.5 個字寬、或有垂直框線穿過的地方把一行切開。
+    /// 只處理沒有旋轉的頁面（旋轉頁維持 PDFKit 的分法）。
+    /// 回傳每段的選取與字形範圍（頁面座標；沒切開時是 nil，用選取本身的範圍）。
+    private static func pieces(of line: PDFSelection, on page: PDFPage, scan: PTPageScan?, sortedBoxes: [CGRect]) -> [(PDFSelection, CGRect?)] {
+        let whole = [(line, CGRect?.none)]
+        guard let scan, page.rotation % 360 == 0, !sortedBoxes.isEmpty else { return whole }
+        let lb = line.bounds(for: page)
+        guard lb.width > 0, lb.height > 0 else { return whole }
+        // sortedBoxes 依 midY 由小到大：用二分搜尋找出這一行高度範圍內的字，不必每一行都掃過整頁的字
+        var lo = 0, hi = sortedBoxes.count
+        while lo < hi { let mid = (lo + hi) / 2; if sortedBoxes[mid].midY < lb.minY { lo = mid + 1 } else { hi = mid } }
+        var end = lo
+        while end < sortedBoxes.count, sortedBoxes[end].midY <= lb.maxY { end += 1 }
+        let boxes = sortedBoxes[lo..<end].filter { $0.midX >= lb.minX - 1 && $0.midX <= lb.maxX + 1 }.sorted { $0.minX < $1.minX }
+        guard boxes.count >= 3 else { return whole }
+        let em = max(4, (boxes.map(\.height).sorted()[boxes.count / 2]) / 1.05)
+        let verticals = scan.gridV.prefix(5000).filter { $0.y0 - 1 <= lb.midY && lb.midY <= $0.y1 + 1 }.map(\.x)
+        var groups: [[CGRect]] = [[boxes[0]]]
+        var reach = boxes[0].maxX
+        for b in boxes.dropFirst() {
+            let ruled = verticals.contains { $0 > reach - 0.5 && $0 < b.minX + 0.5 && $0 > (groups.last?.first?.minX ?? 0) }
+            if ruled || b.minX - reach > em * 1.5 {
+                groups.append([b])
+                reach = b.maxX
+            } else {
+                groups[groups.count - 1].append(b)
+                reach = max(reach, b.maxX)
+            }
+        }
+        guard groups.count > 1 else { return whole }
+        var out: [(PDFSelection, CGRect?)] = []
+        let spans = groups.map { g in g.dropFirst().reduce(g[0]) { $0.union($1) } }
+        for (k, span) in spans.enumerated() {
+            // 選取範圍放到與鄰段空隙的中點：PDFKit 會把貼著空隙的字（例如「數量」的「量」）的字框拉長到空隙裡，只框字形會漏掉。
+            // 這樣選到的範圍會蓋住空隙，所以這一段的位置改用字形範圍，各段之間才保有空隙、不會又被併成同一格
+            let left = k == 0 ? min(lb.minX, span.minX) : (spans[k - 1].maxX + span.minX) / 2
+            let right = k == spans.count - 1 ? max(lb.maxX, span.maxX) : (span.maxX + spans[k + 1].minX) / 2
+            let rect = CGRect(x: left, y: span.minY, width: right - left, height: span.height).insetBy(dx: 0, dy: rectInset(lb.height))
+            guard let s = page.selection(for: rect) else { return whole }
+            out.append((s, span))
+        }
+        return out
+    }
+
+    private static func rectInset(_ height: CGFloat) -> CGFloat { height * 0.15 }
+
+    /// 依 PDFKit 的分行取出文字行（含字型資訊）；同一行裡隔得很開的文字（表格的欄）會切成不同段。
+    static func lines(on page: PDFPage, scan: PTPageScan? = nil) -> [OTTextLine] {
         guard let all = page.selection(for: page.bounds(for: .cropBox)) else { return [] }
         var result: [OTTextLine] = []
-        for line in all.selectionsByLine() {
+        var selections: [(PDFSelection, CGRect?)] = []
+        // 字形數量不合理（惡意或雜訊檔）就不做自訂切行，維持 PDFKit 的分法
+        let sortedBoxes: [CGRect] = (scan?.glyphs.count ?? Int.max) <= 300_000
+            ? (scan?.glyphs.map(\.box).filter { $0.width > 0 }.sorted { $0.midY < $1.midY } ?? []) : []
+        for line in all.selectionsByLine() { selections += pieces(of: line, on: page, scan: scan, sortedBoxes: sortedBoxes) }
+        for (line, glyphSpan) in selections {
             let raw = line.string ?? ""
             if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
-            let frame = toDisplay(line.bounds(for: page), page: page)
+            let sb = line.bounds(for: page)
+            let frame = toDisplay(glyphSpan.map { CGRect(x: $0.minX, y: sb.minY, width: $0.width, height: sb.height) } ?? sb, page: page)
             if frame.width <= 0 || frame.height <= 0 { continue }
             var runs: [OTTextRun] = []
             if let attributed = line.attributedString, attributed.length > 0 {
@@ -214,13 +301,15 @@ enum OTPDFText {
 
     /// 取一頁的文字；沒有文字層而且允許 OCR 時改用辨識。
     static func pageText(_ page: PDFPage, ocr: Bool) throws -> OTPageText {
-        var lines = autoreleasepool { Self.lines(on: page) }
+        let scan = autoreleasepool { Self.layoutScan(on: page) }
+        let rulings = Self.rulings(from: scan, page: page)
+        var lines = autoreleasepool { Self.lines(on: page, scan: scan) }
         var used = false
         if lines.isEmpty && ocr {
             lines = try autoreleasepool { try ocrLines(on: page) }
             used = !lines.isEmpty
         }
-        return OTPageText(size: displaySize(page), lines: lines, usedOCR: used)
+        return OTPageText(size: displaySize(page), lines: lines, usedOCR: used, rulings: used ? OTRulings() : rulings)
     }
 
     static func open(_ url: URL) throws -> PDFDocument {
@@ -290,9 +379,19 @@ struct OTParagraph: Sendable {
     }
 }
 
+/// 合併儲存格：從 (row, col) 起算，橫跨 colSpan 欄、縱跨 rowSpan 列。
+struct OTCellSpan: Sendable {
+    var row: Int
+    var col: Int
+    var rowSpan: Int
+    var colSpan: Int
+}
+
 struct OTTable: Sendable {
     /// rows × columns，每格是若干行文字
     var cells: [[[OTTextLine]]]
+    /// 合併儲存格（沒有合併就是空的）；被合併吃掉的格子不放文字
+    var merges: [OTCellSpan] = []
     /// 欄寬（點）
     var columnWidths: [CGFloat]
     var frame: CGRect
@@ -300,6 +399,21 @@ struct OTTable: Sendable {
 }
 
 enum OTLayout {
+    /// 儲存格裡的文字依閱讀順序排列：由上而下，垂直重疊超過半個字高的算同一行、同一行由左而右。
+    /// 只依 minY 排序的話，同一行的兩段字 minY 差 0.2pt 就會前後顛倒。
+    static func readingOrder(_ lines: [OTTextLine]) -> [OTTextLine] {
+        var out: [OTTextLine] = []
+        var row: [OTTextLine] = []
+        for line in lines.sorted(by: { $0.frame.minY < $1.frame.minY }) {
+            if let first = row.first, line.frame.midY - first.frame.midY > min(first.frame.height, line.frame.height) / 2 {
+                out += row.sorted { $0.frame.minX < $1.frame.minX }
+                row = []
+            }
+            row.append(line)
+        }
+        return out + row.sorted { $0.frame.minX < $1.frame.minX }
+    }
+
     static func isCJK(_ c: Character) -> Bool {
         guard let v = c.unicodeScalars.first?.value else { return false }
         return (0x2E80...0x9FFF).contains(v) || (0xF900...0xFAFF).contains(v) || (0xFF00...0xFFEF).contains(v) || (0x3000...0x303F).contains(v)
@@ -382,13 +496,37 @@ enum OTLayout {
     }
 
     /// 頁面 → 段落與表格。
+    /// 框線表格：框線決定儲存格（含合併），文字依位置填進去。
+    static func latticeTable(_ t: OTLatticeTable, lines: [OTTextLine]) -> OTTable {
+        var grid = Array(repeating: Array(repeating: [OTTextLine](), count: t.cols), count: t.rows)
+        for line in lines {
+            let p = CGPoint(x: line.frame.midX, y: line.frame.midY)
+            if let cell = t.cells.first(where: { $0.frame.insetBy(dx: -1, dy: -1).contains(p) }) { grid[cell.row][cell.col].append(line) }
+        }
+        let widths = (0..<t.cols).map { max(8, t.xs[$0 + 1] - t.xs[$0]) }
+        let merges = t.cells.filter { $0.rowSpan > 1 || $0.colSpan > 1 }.map { OTCellSpan(row: $0.row, col: $0.col, rowSpan: $0.rowSpan, colSpan: $0.colSpan) }
+        return OTTable(cells: grid, merges: merges, columnWidths: widths, frame: t.frame)
+    }
+
     static func blocks(_ page: OTPageText, detectTables: Bool = true) -> [OTBlock] {
-        let rowGroups = rows(page.lines).map { cells(in: $0) }
-        guard !rowGroups.isEmpty else { return [] }
+        // 先找有框線的表格，裡面的文字不再走一般排版
+        var lattice: [OTTable] = []
+        var flowLines = page.lines
+        if detectTables {
+            for t in OTLattice.tables(page.rulings) {
+                let area = t.frame.insetBy(dx: -2, dy: -2)
+                let inside = flowLines.filter { area.contains(CGPoint(x: $0.frame.midX, y: $0.frame.midY)) }
+                guard t.cells.count >= 4, inside.count >= 2 else { continue }
+                flowLines.removeAll { area.contains(CGPoint(x: $0.frame.midX, y: $0.frame.midY)) }
+                lattice.append(latticeTable(t, lines: inside))
+            }
+        }
+        let rowGroups = rows(flowLines).map { cells(in: $0) }
+        guard !rowGroups.isEmpty || !lattice.isEmpty else { return [] }
         let bodySize = median(page.lines.flatMap { line in Array(repeating: line.size, count: max(1, min(line.text.count, 200))) }) ?? 11
 
         // 1. 找表格：連續兩列以上、每列有兩格以上
-        var blocks: [(kind: Int, rows: [[OTTextLine]])] = []   // kind 0：一般列，1：表格
+        var blocks: [(kind: Int, rows: [[OTTextLine]], table: OTTable?)] = []   // kind 0：一般列，1：表格（table 有值＝框線表格）
         var i = 0
         while i < rowGroups.count {
             if detectTables, rowGroups[i].count >= 2 {
@@ -405,14 +543,22 @@ enum OTLayout {
                 if j - i >= 2 {
                     let bands = columnBands(Array(rowGroups[i..<j]), gap: bodySize * 0.15)
                     if bands.count >= 2 {
-                        blocks.append((1, Array(rowGroups[i..<j])))
+                        blocks.append((1, Array(rowGroups[i..<j]), nil))
                         i = j
                         continue
                     }
                 }
             }
-            blocks.append((0, [rowGroups[i]]))
+            blocks.append((0, [rowGroups[i]], nil))
             i += 1
+        }
+
+        // 框線表格依垂直位置插回去
+        for table in lattice {
+            let index = blocks.firstIndex { b in
+                (b.table?.frame.minY ?? b.rows.first?.map(\.frame.minY).min() ?? 0) > table.frame.minY
+            } ?? blocks.count
+            blocks.insert((1, [], table), at: index)
         }
 
         // 2. 一般列 → 段落
@@ -452,25 +598,28 @@ enum OTLayout {
         for block in blocks {
             if block.kind == 1 {
                 flushParagraph()
-                var table = makeTable(block.rows, bodySize: bodySize)
-                let top = block.rows.first?.map(\.frame.minY).min() ?? 0
+                var table = block.table ?? makeTable(block.rows, bodySize: bodySize)
+                let top = block.table?.frame.minY ?? block.rows.first?.map(\.frame.minY).min() ?? 0
                 table.spaceBefore = lastBottom.map { min(max(0, top - $0 - bodySize * 0.4), 36) } ?? 0
                 result.append(.table(table))
-                lastBottom = block.rows.last?.map(\.frame.maxY).max()
+                lastBottom = block.table?.frame.maxY ?? block.rows.last?.map(\.frame.maxY).max()
                 continue
             }
             // 同一列有多段（但不成表格）：用 Tab 接起來
             var row = block.rows[0]
             var line = row.removeFirst()
             for other in row {
-                line.runs[line.runs.count - 1].text += "\t"
+                // 左右齊行的英文字距可能超過切段門檻：空隙不到三個字寬就當成一般空白
+                line.runs[line.runs.count - 1].text += other.frame.minX - line.frame.maxX < line.size * 3 ? " " : "\t"
                 line.runs += other.runs
                 line.frame = line.frame.union(other.frame)
             }
             if let last = pending.last {
                 let gap = line.frame.minY - last.frame.maxY
                 let sameSize = abs(line.size - last.size) <= max(0.6, last.size * 0.1)
-                let lastEndsEarly = last.frame.maxX < textRight - max(last.size * 4, (textRight - textLeft) * 0.12)
+                // 跟這一段自己的右緣比，不跟整頁最寬的行比：頁面上有更寬的行時，窄的段落才不會每行都斷開
+                let right = max(line.frame.maxX, pending.map(\.frame.maxX).max() ?? 0)
+                let lastEndsEarly = last.frame.maxX < right - max(last.size * 4, (right - textLeft) * 0.12)
                 let startsBullet = line.text.first.map { "•●▪■◆-–*·➢✓□".contains($0) } ?? false
                     || line.text.range(of: #"^(\d{1,2}[\.、)）]|[（(]\d{1,2}[)）]|[一二三四五六七八九十]+、)"#, options: .regularExpression) != nil
                 let indentJump = pending.count > 1 && abs(line.frame.minX - last.frame.minX) > last.size * 2.5

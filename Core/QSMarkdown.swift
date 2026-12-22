@@ -125,7 +125,9 @@ final class QSMarkdown {
         let ipi = run.inlinePresentationIntent ?? []
         if ipi.contains(.lineBreak) { return "<br>" }
         if ipi.contains(.softBreak) { return "\n" }
-        if ipi.contains(.inlineHTML) || ipi.contains(.blockHTML) { return text }
+        // 原始 HTML 一律逸出後當文字顯示：預覽的來源檔不可信，直通會讓 <script>、onerror、
+        // 遠端 <img> 在預覽視窗裡執行或外連。
+        if ipi.contains(.inlineHTML) || ipi.contains(.blockHTML) { return QSHTML.escape(text) }
         if let img = run.imageURL { taskCheck = false; return image(img, alt: text) }
 
         var t = text
@@ -143,17 +145,30 @@ final class QSMarkdown {
         if ipi.contains(.strikethrough) { s = "<del>\(s)</del>" }
         if ipi.contains(.emphasized) { s = "<em>\(s)</em>" }
         if ipi.contains(.stronglyEmphasized) { s = "<strong>\(s)</strong>" }
-        if let link = run.link { s = "<a href=\"\(QSHTML.escape(link.absoluteString))\">\(s)</a>" }
+        if let link = run.link, let safe = QSMarkdown.safeLink(link) { s = "<a href=\"\(QSHTML.escape(safe))\">\(s)</a>" }
         return prefix + s
+    }
+
+    /// 連結只允許這幾種協定：逸出不等於驗證，javascript: 逸出後照樣會執行。
+    private static let linkSchemes: Set<String> = ["http", "https", "mailto", "ftp", "ftps"]
+
+    static func safeLink(_ url: URL) -> String? {
+        let s = url.absoluteString
+        if s.hasPrefix("#") { return s }
+        guard let scheme = url.scheme?.lowercased() else { return s.hasPrefix("/") && !s.hasPrefix("//") ? s : nil }
+        return linkSchemes.contains(scheme) ? s : nil
     }
 
     private func image(_ url: URL, alt: String) -> String {
         let altEsc = QSHTML.escape(alt)
         if url.isFileURL {
-            let path = url.standardizedFileURL
-            if let size = (try? path.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size < 15_000_000,
+            // 只讀文件所在資料夾底下的圖片（連符號連結都解開後再比對），且副檔名必須是圖片類型
+            let path = url.absoluteURL.resolvingSymlinksInPath()
+            let base = baseURL?.resolvingSymlinksInPath().path
+            if let base, path.path.hasPrefix(base.hasSuffix("/") ? base : base + "/"),
+               let type = UTType(filenameExtension: path.pathExtension.lowercased()), type.conforms(to: .image),
+               let size = (try? path.resourceValues(forKeys: [.fileSizeKey]))?.fileSize, size < 15_000_000,
                let data = try? Data(contentsOf: path) {
-                let type = UTType(filenameExtension: path.pathExtension.lowercased()) ?? .image
                 imageCount += 1
                 let name = "md-img-\(imageCount)"
                 attachments[name] = QSAttachment(data: data, contentType: type)
@@ -161,7 +176,8 @@ final class QSMarkdown {
             }
             return "<span class=\"img-missing\">🖼 \(altEsc.isEmpty ? QSHTML.escape(url.lastPathComponent) : altEsc)</span>"
         }
-        return "<img src=\"\(QSHTML.escape(url.absoluteString))\" alt=\"\(altEsc)\">"
+        // 非本機圖片不載入：data: 可夾帶 SVG 指令碼，http(s) 會在預覽時外連洩漏 IP 與「已預覽」訊號。
+        return "<span class=\"img-missing\">🖼 \(altEsc.isEmpty ? QSHTML.escape(url.lastPathComponent) : altEsc)</span>"
     }
 
     // MARK: Front matter（YAML 標頭）

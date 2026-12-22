@@ -57,7 +57,16 @@ enum CVDocumentConverter {
         }
         var docAttrs: NSDictionary?
         var readOptions: [NSAttributedString.DocumentReadingOptionKey: Any] = [.documentType: documentType(kind)]
-        if kind == .html { readOptions[.timeout] = 15.0 }
+        if kind == .html {
+            readOptions[.timeout] = 15.0
+            // 沒寫 <meta charset> 時系統會當成 Latin-1 讀：使用者指定了編碼就用它，否則內容是合法 UTF-8（且不是純 ASCII）就當 UTF-8
+            if let forced = options.sourceEncoding.encoding {
+                readOptions[.characterEncoding] = forced.rawValue
+            } else if let data = try? Data(contentsOf: url), data.contains(where: { $0 >= 0x80 }),
+                      String(data: data, encoding: .utf8) != nil {
+                readOptions[.characterEncoding] = String.Encoding.utf8.rawValue
+            }
+        }
         do {
             let text = try NSAttributedString(url: url, options: readOptions, documentAttributes: &docAttrs)
             let attrs = (docAttrs as? [NSAttributedString.DocumentAttributeKey: Any]) ?? [:]

@@ -35,25 +35,30 @@ struct MainView: View {
                 .padding(14)
             }
         } detail: {
-            Group {
+            ZStack {
                 if let tool = state.openTool {
                     if let custom = tool.customPage {
-                        CustomToolPage(tool: tool, content: custom())
+                        CustomToolPage(tool: tool, content: custom()).transition(Motion.swap)
                     } else {
-                        ToolPageView(tool: tool, files: state.pendingFiles).id(state.pageToken)
+                        ToolPageView(tool: tool, files: state.pendingFiles).id(state.pageToken).transition(Motion.swap)
                     }
                 } else {
                     switch state.sidebar ?? .allTools {
-                    case .allTools: ToolHubView(category: nil)
-                    case .category(let c): ToolHubView(category: c).id(c)
-                    case .converter: ConverterView(model: state.converter)
-                    case .preview: PreviewTestView()
-                    case .integration: IntegrationView()
+                    case .allTools: ToolHubView(category: nil).transition(Motion.swap)
+                    case .category(let c): ToolHubView(category: c).id(c).transition(Motion.swap)
+                    case .converter: ConverterView(model: state.converter).transition(Motion.swap)
+                    case .preview: PreviewTestView().transition(Motion.swap)
+                    case .integration: IntegrationView().transition(Motion.swap)
                     }
                 }
             }
             .frame(minWidth: 720, minHeight: 560)
+            .background(Color(nsColor: .windowBackgroundColor))
+            .animation(Motion.page, value: state.openToolID)
+            .animation(Motion.page, value: state.pageToken)
+            .animation(Motion.page, value: state.sidebar)
         }
+        .respectsReducedMotion()
     }
 
     private func sidebarRow(_ title: String, _ symbol: String, _ tint: Color) -> some View {

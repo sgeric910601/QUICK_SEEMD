@@ -140,15 +140,26 @@ final class OTDocxBuilder {
         }
         xml += "</w:tblBorders><w:tblLayout w:type=\"fixed\"/><w:tblCellMar><w:left w:w=\"80\" w:type=\"dxa\"/><w:right w:w=\"80\" w:type=\"dxa\"/></w:tblCellMar></w:tblPr><w:tblGrid>"
         xml += widths.map { "<w:gridCol w:w=\"\($0)\"/>" }.joined() + "</w:tblGrid>"
+        // 合併儲存格：每個格子屬於哪個合併區（起點與跨度）。被橫向吃掉的格子不輸出；縱向延續的格子輸出 vMerge。
+        func span(_ r: Int, _ c: Int) -> OTCellSpan {
+            t.merges.first { r >= $0.row && r < $0.row + $0.rowSpan && c >= $0.col && c < $0.col + $0.colSpan }
+                ?? OTCellSpan(row: r, col: c, rowSpan: 1, colSpan: 1)
+        }
         for (r, row) in t.cells.enumerated() {
             let header = r == 0 && row.allSatisfy { $0.isEmpty || $0.allSatisfy(\.isBold) } && row.contains { !$0.isEmpty }
             xml += "<w:tr>" + (header ? "<w:trPr><w:tblHeader/></w:trPr>" : "")
             for (c, cell) in row.enumerated() {
-                xml += "<w:tc><w:tcPr><w:tcW w:w=\"\(widths[min(c, widths.count - 1)])\" w:type=\"dxa\"/></w:tcPr>"
+                let s = span(r, c)
+                if c != s.col { continue }
+                let width = (c..<min(c + s.colSpan, widths.count)).reduce(0) { $0 + widths[$1] }
+                var tcPr = "<w:tcW w:w=\"\(width)\" w:type=\"dxa\"/>"
+                if s.colSpan > 1 { tcPr += "<w:gridSpan w:val=\"\(s.colSpan)\"/>" }
+                if s.rowSpan > 1 { tcPr += r == s.row ? "<w:vMerge w:val=\"restart\"/>" : "<w:vMerge/>" }
+                xml += "<w:tc><w:tcPr>\(tcPr)</w:tcPr>"
                 if cell.isEmpty {
                     xml += "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/></w:pPr></w:p>"
                 } else {
-                    let para = OTParagraph(lines: cell.sorted { $0.frame.minY < $1.frame.minY })
+                    let para = OTParagraph(lines: OTLayout.readingOrder(cell))
                     let numeric = para.lines.count == 1 && para.lines[0].text.range(of: #"^[-+(]?[$€¥£]?\s?[\d,]+(\.\d+)?%?\)?$"#, options: .regularExpression) != nil
                     xml += "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\"/>\(numeric ? "<w:jc w:val=\"right\"/>" : "")</w:pPr>\(para.runs.map(runXML).joined())</w:p>"
                 }
@@ -239,7 +250,7 @@ enum OTCell: Sendable, Equatable {
 
     // 樣式編號（對應 styles.xml 的 cellXfs）
     static let styleDefault = 0, styleHeader = 1, styleInteger = 2, styleDecimal = 3, stylePercent0 = 4,
-               stylePercent2 = 5, stylePercent1 = 6, styleWrap = 7, stylePlainNumber = 8
+               stylePercent2 = 5, stylePercent1 = 6, styleWrap = 7, stylePlainNumber = 8, styleHeaderWrap = 9
 
     /// 把文字判讀成數字（12,400 → 12400、23.5% → 0.235、(1,200) → -1200）。保留 0912 這類編號為文字。
     static func parse(_ raw: String, convertNumbers: Bool) -> OTCell {
@@ -293,6 +304,40 @@ enum OTXLSXWriter {
         s.unicodeScalars.reduce(0) { $0 + ($1.value > 0x2E80 ? 2 : 1) }
     }
 
+    /// 欄寬上限（字元數）；更長的文字改成換行。
+    static let maxColumnWidth = 60
+
+    static func longestLine(_ s: String) -> Int {
+        s.split(whereSeparator: \.isNewline).map { displayWidth(String($0)) }.max() ?? 0
+    }
+
+    /// 換行後是否超過 Excel 的列高上限（409pt，約 25 行），超過的部分 Excel 不會印出來。
+    /// 欄寬以數字寬度計，W、M 約為 1.75 倍，自動換行的行數照這個估。
+    static func exceedsExcelRowHeight(_ s: String) -> Bool {
+        s.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            .reduce(0) { $0 + max(1, (displayWidth(String($1)) * 7 / 4 + maxColumnWidth - 1) / maxColumnWidth) } > 24
+    }
+
+    /// 只有一格有內容的列（標題、單獨的備註），不決定欄寬。
+    static func isLone(_ row: [String]) -> Bool {
+        row.lazy.filter { !$0.allSatisfy(\.isWhitespace) }.prefix(2).count == 1
+    }
+
+    /// 超過這個寬度的欄才算長文字欄；編號、信箱等短欄不折行。
+    static let longColumnWidth = 40
+
+    static func contentWidths(_ rows: [[String]]) -> [Int] {
+        rows.reduce(into: []) { widths, row in
+            if row.count > widths.count { widths += Array(repeating: 0, count: row.count - widths.count) }
+            guard !isLone(row) else { return }
+            for (c, cell) in row.enumerated() { widths[c] = max(widths[c], longestLine(cell)) }
+        }
+    }
+
+    static func longColumnCount(_ rows: [[String]]) -> Int {
+        contentWidths(rows).filter { $0 > longColumnWidth }.count
+    }
+
     static func sheetNames(_ sheets: [OTSheet]) -> [String] {
         var used = Set<String>()
         return sheets.enumerated().map { i, s in
@@ -327,15 +372,25 @@ enum OTXLSXWriter {
             var widths = [Int](repeating: 6, count: columns)
             // 欄寬只看有兩格以上的列（橫跨的標題文字可以延伸到旁邊的欄）
             let multi = sheet.rows.filter { $0.filter { $0 != .empty }.count >= 2 }
-            for row in (multi.isEmpty ? sheet.rows : multi).prefix(3000) {
+            for row in multi.isEmpty ? sheet.rows : multi {
                 for (c, cell) in row.enumerated() {
                     let w: Int
                     switch cell {
-                    case .text(let s): w = (s.split(separator: "\n").map { displayWidth(String($0)) }.max() ?? 0) + 2
+                    case .text(let s): w = min(maxColumnWidth, longestLine(s) + 2)
                     case .number(let v, _): w = String(format: "%.2f", v).count + 3
                     case .empty: w = 0
                     }
-                    widths[c] = min(60, max(widths[c], w))
+                    widths[c] = max(widths[c], w)
+                }
+            }
+            // 只有一格的列：標題長度就延伸到旁邊的欄，更長的（例如只填了備註）一樣要換行
+            func isLone(_ row: [OTCell]) -> Bool { !multi.isEmpty && row.filter { $0 != .empty }.count == 1 }
+            func spills(_ c: Int, _ s: String) -> Bool {
+                longestLine(s) <= max(2 * maxColumnWidth, widths[c...].reduce(0, +))
+            }
+            for row in sheet.rows where isLone(row) {
+                for (c, cell) in row.enumerated() {
+                    if case .text(let s) = cell, !spills(c, s) { widths[c] = maxColumnWidth }
                 }
             }
             var xml = OTXML.header + "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"\(OTXML.relNS)\">"
@@ -352,6 +407,7 @@ enum OTXLSXWriter {
             var chunk = ""
             for (r, row) in sheet.rows.enumerated() {
                 chunk += "<row r=\"\(r + 1)\">"
+                let lone = isLone(row)
                 for (c, cell) in row.enumerated() {
                     let ref = "\(columnName(c))\(r + 1)"
                     let header = sheet.headerRow == r
@@ -359,7 +415,9 @@ enum OTXLSXWriter {
                     case .empty:
                         continue
                     case .text(let s):
-                        let style = header ? OTCell.styleHeader : (s.contains("\n") ? OTCell.styleWrap : OTCell.styleDefault)
+                        // 過長又不換行的格子會被切掉，或把整頁縮小
+                        let wrap = s.contains(where: \.isNewline) || (longestLine(s) + 2 > widths[c] && !(lone && spills(c, s)))
+                        let style = header ? (wrap ? OTCell.styleHeaderWrap : OTCell.styleHeader) : (wrap ? OTCell.styleWrap : OTCell.styleDefault)
                         chunk += "<c r=\"\(ref)\"\(style == 0 ? "" : " s=\"\(style)\"") t=\"s\"><v>\(sid(s))</v></c>"
                     case .number(let v, let style):
                         let text = v == v.rounded() && abs(v) < 1e15 ? String(Int64(v)) : String(v)
@@ -378,7 +436,7 @@ enum OTXLSXWriter {
         sst += "</sst>"
         parts["xl/sharedStrings.xml"] = Data(sst.utf8)
         parts["xl/styles.xml"] = Data((OTXML.header + """
-        <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="0.0%"/></numFmts><fonts count="2"><font><sz val="12"/><name val="Calibri"/><family val="2"/></font><font><b/><sz val="12"/><name val="Calibri"/><family val="2"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFEFF2F6"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="9"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/><xf numFmtId="3" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="4" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="9" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="10" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment wrapText="1" vertical="top"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>
+        <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="0.0%"/></numFmts><fonts count="2"><font><sz val="12"/><name val="Calibri"/><family val="2"/></font><font><b/><sz val="12"/><name val="Calibri"/><family val="2"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFEFF2F6"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="10"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top"/></xf><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment vertical="top"/></xf><xf numFmtId="3" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment vertical="top"/></xf><xf numFmtId="4" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment vertical="top"/></xf><xf numFmtId="9" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment vertical="top"/></xf><xf numFmtId="10" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment vertical="top"/></xf><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment vertical="top"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment wrapText="1" vertical="top"/></xf><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top"/></xf><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment wrapText="1" vertical="top"/></xf></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>
         """).utf8)
         var sheetEntries = "", rels = "", overrides = ""
         for (i, name) in names.enumerated() {

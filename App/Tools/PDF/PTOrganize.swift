@@ -128,26 +128,26 @@ final class PTOrganizeSession: PTSession {
     }
 
     func delete(_ ids: Set<UUID>) {
-        withAnimation(.easeOut(duration: 0.15)) { pages.removeAll { ids.contains($0.id) } }
+        withAnimation(Motion.page) { pages.removeAll { ids.contains($0.id) } }
         selection.subtract(ids)
     }
 
     func insertBlank(after id: UUID?) {
         let index = id.flatMap { id in pages.firstIndex { $0.id == id } }.map { $0 + 1 } ?? pages.count
-        withAnimation(.easeOut(duration: 0.15)) { pages.insert(PTOrgPage(source: nil), at: index) }
+        withAnimation(Motion.page) { pages.insert(PTOrgPage(source: nil), at: index) }
     }
 
     func move(_ id: UUID, to target: UUID) {
         guard id != target, let from = pages.firstIndex(where: { $0.id == id }), let to = pages.firstIndex(where: { $0.id == target }) else { return }
-        withAnimation(.easeInOut(duration: 0.15)) {
+        withAnimation(Motion.page) {
             pages.move(fromOffsets: IndexSet(integer: from), toOffset: to > from ? to + 1 : to)
         }
     }
 
-    func reverse() { withAnimation { pages.reverse() } }
+    func reverse() { withAnimation(Motion.page) { pages.reverse() } }
 
     func reset() {
-        withAnimation { pages = (0..<originalCount).map { PTOrgPage(source: $0) } }
+        withAnimation(Motion.page) { pages = (0..<originalCount).map { PTOrgPage(source: $0) } }
         selection = []
     }
 
@@ -257,6 +257,8 @@ private struct PTPageCell: View {
     let selected: Bool
     @State private var image: CGImage?
     @State private var hovering = false
+    /// 只用來顯示的累加角度，出現時對齊實際角度
+    @State private var angle: Int?
     @Environment(\.toolTint) private var tint
 
     private let box = CGSize(width: 132, height: 150)
@@ -290,11 +292,19 @@ private struct PTPageCell: View {
             }
         }
         .contentShape(Rectangle())
-        .onHover { hovering = $0 }
+        .onHover { h in withAnimation(Motion.quick) { hovering = h } }
         .onTapGesture { session.tap(item.id) }
         .task(id: item.source) {
             guard let s = item.source, let renderer = session.renderer else { image = nil; return }
             image = await renderer.thumbnail(s)
+        }
+        .animation(Motion.quick, value: image == nil)
+        .animation(Motion.quick, value: selected)
+        .onAppear { angle = item.rotation }
+        .onChange(of: item.rotation) { old, new in
+            // 從畫面上的角度算起，跟 onAppear 誰先執行都不會多轉
+            let shown = angle ?? old
+            withAnimation(Motion.page) { angle = shown + Motion.shortestTurn(from: shown, to: new) }
         }
         .help(item.source.map { "原檔第 \($0 + 1) 頁" } ?? "空白頁")
     }
@@ -322,10 +332,10 @@ private struct PTPageCell: View {
             }
         }
         .frame(width: unrotated.width, height: unrotated.height)
-        .rotationEffect(.degrees(Double(item.rotation)))
+        .rotationEffect(.degrees(Double(angle ?? item.rotation)))
         .frame(width: fitted.width, height: fitted.height)
         .shadow(color: .black.opacity(0.18), radius: 3, y: 1)
-        .animation(.easeInOut(duration: 0.2), value: item.rotation)
+        .animation(Motion.page, value: item.rotation)
     }
 
     private var toolbar: some View {
@@ -372,8 +382,8 @@ private struct PTAddBlankCell: View {
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
+        .buttonStyle(PressScaleStyle())
+        .onHover { h in withAnimation(Motion.quick) { hovering = h } }
     }
 }
 

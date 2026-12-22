@@ -51,6 +51,7 @@ final class DragWheelController {
     private var dragFiles: [URL] = []
     private var previousFlags: NSEvent.ModifierFlags = []
     private var cancelledThisDrag = false
+    fileprivate var hideToken = 0
     let model = WheelModel()
 
     func start() {
@@ -111,7 +112,10 @@ final class DragWheelController {
         guard let mode = Mode.allCases.first(where: { pressed.contains($0.key.flag) }) else { return }
         cancelledThisDrag = false
         if panel?.isVisible == true {
-            if model.mode != mode { model.configure(files: model.files, mode: mode) }
+            if model.mode != mode {
+                model.configure(files: model.files, mode: mode)
+                NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+            }
         } else {
             show(files: dragFiles, mode: mode, at: NSEvent.mouseLocation)
         }
@@ -158,6 +162,7 @@ final class DragWheelController {
             origin.x = min(max(origin.x, f.minX), f.maxX - size)
             origin.y = min(max(origin.y, f.minY), f.maxY - size)
         }
+        hideToken &+= 1   // 取消還在淡出的隱藏，避免它把剛叫出來的輪盤關掉
         panel?.setFrame(NSRect(origin: origin, size: NSSize(width: size, height: size)), display: true)
         panel?.alphaValue = 0
         panel?.orderFrontRegardless()
@@ -165,14 +170,24 @@ final class DragWheelController {
             ctx.duration = 0.12
             panel?.animator().alphaValue = 1
         }
-        model.appeared = true
     }
 
     func hide() {
         model.hovered = nil
         model.centerHovered = false
         model.appeared = false
-        panel?.orderOut(nil)
+        guard let panel, panel.isVisible else { return }
+        hideToken &+= 1
+        let token = hideToken
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.13
+            panel.animator().alphaValue = 0
+        }, completionHandler: {
+            MainActor.assumeIsolated {
+                let c = DragWheelController.shared
+                if c.hideToken == token { c.panel?.orderOut(nil) }
+            }
+        })
     }
 
     /// 放到某一格。
@@ -244,12 +259,27 @@ final class WheelModel: ObservableObject {
     @Published var hovered: Int?
     @Published var centerHovered = false
     @Published var appeared = false
+    /// 展開的起點（角度，0° 在正上方）：切換輪盤時從游標原本停的方向往兩側展開，第一次開啟從正上方開始。
+    /// 存角度而不是格子編號：新舊輪盤格數不同，同一個編號會落在不同方向。
+    @Published var originAngle = 0.0
+
+    /// 角度落在 count 格輪盤的哪一格。
+    nonisolated static func nearestIndex(angle: Double, count: Int) -> Int {
+        let n = max(count, 1)
+        return Int((angle / (360 / Double(n))).rounded()) % n
+    }
 
     func configure(files: [URL], mode: DragWheelController.Mode) {
         self.files = files
         self.mode = mode
+        originAngle = hovered.map { Double($0) * 360 / Double(max(segments.count, 1)) } ?? 0
         hovered = nil
         segments = WheelCatalog.segments(for: files, mode: mode)
+        // 先畫出收合的狀態，下一個畫面更新才展開，切換輪盤時也會重播一次展開動畫
+        appeared = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { [weak self] in
+            MainActor.assumeIsolated { self?.appeared = true }
+        }
     }
 
     /// 由相對中心點的位置算出是哪一格（nil 代表中心或外圍）。
@@ -347,8 +377,14 @@ enum WheelCatalog {
 private struct SectorShape: Shape {
     let start: Angle
     let end: Angle
-    let inner: CGFloat
-    let outer: CGFloat
+    var inner: CGFloat
+    var outer: CGFloat
+
+    /// 內外半徑可動畫（滑過的那一格會往外長出來）。
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(inner, outer) }
+        set { inner = newValue.first; outer = newValue.second }
+    }
 
     func path(in rect: CGRect) -> Path {
         let c = CGPoint(x: rect.midX, y: rect.midY)
@@ -363,39 +399,101 @@ private struct SectorShape: Shape {
 
 struct WheelView: View {
     @ObservedObject var model: WheelModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// 每一格的文字區塊都用同一個尺寸，圖示與標題才會對齊在同一圈上。
+    /// 文字框是軸對齊的長方形，格子是扇形：九格、十格時斜角的格子四角會跨進隔壁格，
+    /// 寬度依格數算過（半徑 138、高 52、留 2pt 邊距的最大寬：8 格 87、9 格 72、10 格 64）。
+    private static func labelWidth(_ count: Int) -> CGFloat { count >= 10 ? 62 : count == 9 ? 70 : 78 }
+    private static let labelHeight: CGFloat = 52
+
+    /// 「文字辨識 (OCR)」這類帶括號的標題在括號前換行，不要被硬切在字中間。
+    private static func wrapped(_ title: String) -> String {
+        title.replacingOccurrences(of: " (", with: "\n(")
+    }
+
+    /// 進場：從起點格往兩側錯開展開，最遠的格子最多晚 0.08 秒；總長約 0.2 秒、幾乎不回彈。
+    /// 減少動態效果時只淡入，不縮放、不位移、不錯開。
+    private func entrance(_ i: Int, of n: Int) -> Animation {
+        if reduceMotion { return .easeOut(duration: 0.12) }
+        let d = abs(i - WheelModel.nearestIndex(angle: model.originAngle, count: n))
+        let steps = Double(min(d, n - d)), farthest = Double(max(1, n / 2))
+        return .spring(response: 0.22, dampingFraction: 0.86).delay(steps / farthest * 0.08)
+    }
+
+    private var frameAnimation: Animation { reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.22, dampingFraction: 0.86) }
+    /// 減少動態效果時，縮放、旋轉、飛出都停在最終狀態
+    private func grown(_ appeared: Bool) -> Bool { appeared || reduceMotion }
+
+    private static let hoverAnimation = Animation.spring(response: 0.24, dampingFraction: 0.68)
 
     var body: some View {
         let n = max(model.segments.count, 1)
         let width = 360.0 / Double(n)
+        let appeared = model.appeared
         ZStack {
             Circle()
                 .fill(.regularMaterial)
                 .frame(width: WheelModel.outerRadius * 2, height: WheelModel.outerRadius * 2)
                 .shadow(color: .black.opacity(0.28), radius: 18, y: 6)
+                .scaleEffect(grown(appeared) ? 1 : 0.8)
+                .opacity(appeared ? 1 : 0)
+                .animation(frameAnimation, value: appeared)
+
             ForEach(Array(model.segments.enumerated()), id: \.element.id) { i, seg in
                 let start = Angle.degrees(Double(i) * width - width / 2)
                 let end = Angle.degrees(Double(i) * width + width / 2)
                 let hovered = model.hovered == i
-                SectorShape(start: start, end: end, inner: WheelModel.innerRadius, outer: WheelModel.outerRadius)
-                    .fill(hovered ? seg.tint : Color.clear)
-                SectorShape(start: start, end: end, inner: WheelModel.innerRadius, outer: WheelModel.outerRadius)
-                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                // 滑過的那一格往外長出來、往內縮一點，看起來像被拉起
+                let inner = WheelModel.innerRadius - (hovered ? 4 : 0)
+                let outer = WheelModel.outerRadius + (hovered ? 12 : 0)
+
+                SectorShape(start: start, end: end, inner: inner, outer: outer)
+                    .fill(seg.tint.opacity(hovered ? 1 : 0))
+                    .shadow(color: seg.tint.opacity(hovered ? 0.45 : 0), radius: 10)
+                    .scaleEffect(grown(appeared) ? 1 : 0.5)
+                    .opacity(appeared ? 1 : 0)
+                    .animation(entrance(i, of: n), value: appeared)
+                    .animation(Self.hoverAnimation, value: hovered)
+
+                SectorShape(start: start, end: end, inner: inner, outer: outer)
+                    .stroke(Color.primary.opacity(hovered ? 0.16 : 0.08), lineWidth: hovered ? 1.5 : 1)
+                    .scaleEffect(grown(appeared) ? 1 : 0.5)
+                    .opacity(appeared ? 1 : 0)
+                    .animation(entrance(i, of: n), value: appeared)
+                    .animation(Self.hoverAnimation, value: hovered)
+
                 let mid = (Double(i) * width - 90) * .pi / 180
-                let r = (WheelModel.innerRadius + WheelModel.outerRadius) / 2 + 6
-                VStack(spacing: 3) {
-                    Image(systemName: seg.symbol).font(.system(size: 17, weight: .semibold))
-                    Text(seg.title).font(.system(size: 12, weight: .bold)).lineLimit(2).multilineTextAlignment(.center).minimumScaleFactor(0.75)
+                let r = (WheelModel.innerRadius + WheelModel.outerRadius) / 2 + 6 + (hovered ? 6 : 0)
+                // 展開前文字收在中心附近，展開時往外飛到自己的位置
+                let radius = grown(appeared) ? r : WheelModel.innerRadius * 0.4
+                VStack(spacing: 4) {
+                    Image(systemName: seg.symbol)
+                        .font(.system(size: 17, weight: .semibold))
+                        .frame(height: 20)
+                        .scaleEffect(hovered ? 1.15 : 1)
+                    Text(Self.wrapped(seg.title))
+                        .font(.system(size: 12, weight: .bold))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .minimumScaleFactor(0.7)
+                        .frame(width: Self.labelWidth(n), height: 28, alignment: .top)
                 }
-                .frame(width: 92)
+                .frame(width: Self.labelWidth(n), height: Self.labelHeight, alignment: .top)
                 .foregroundStyle(hovered ? Color.white : (seg.tint == .gray ? Color.secondary : seg.tint))
-                .scaleEffect(hovered ? 1.12 : 1)
-                .offset(x: cos(mid) * r, y: sin(mid) * r)
-                .animation(.easeOut(duration: 0.12), value: hovered)
+                .opacity(appeared ? 1 : 0)
+                .offset(x: cos(mid) * radius, y: sin(mid) * radius)
+                .animation(entrance(i, of: n), value: appeared)
+                .animation(Self.hoverAnimation, value: hovered)
             }
+
             // 中心：檔案與模式
             Circle()
                 .fill(model.centerHovered ? Color.accentColor.opacity(0.25) : Color(nsColor: .windowBackgroundColor))
                 .frame(width: WheelModel.innerRadius * 2 - 8, height: WheelModel.innerRadius * 2 - 8)
+                .overlay(
+                    Circle().strokeBorder(Color.accentColor.opacity(model.centerHovered ? 0.9 : 0), lineWidth: 2)
+                )
                 .overlay(
                     VStack(spacing: 2) {
                         if let f = model.files.first {
@@ -403,17 +501,25 @@ struct WheelView: View {
                         }
                         Text(model.files.count > 1 ? "\(model.files.count) 個檔案・\(model.mode.title)" : model.mode.title)
                             .font(.system(size: 12, weight: .bold))
-                        Text(DragWheelController.Mode.allCases.filter { $0 != model.mode }.map { "\($0.key.symbol) \($0.title)" }.joined(separator: "  ") + "  esc 取消")
-                            .font(.system(size: 8.5)).foregroundStyle(.secondary)
                             .lineLimit(1).minimumScaleFactor(0.7)
                             .frame(width: WheelModel.innerRadius * 2 - 22)
+                        // 圓形中心越靠下越窄：提示分兩行、寬度收小，才不會碰到圓邊
+                        Text(DragWheelController.Mode.allCases.filter { $0 != model.mode }.map { "\($0.key.symbol) \($0.title)" }.joined(separator: "  ") + "\nesc 取消")
+                            .font(.system(size: 9)).foregroundStyle(.secondary)
+                            .lineLimit(2).multilineTextAlignment(.center).minimumScaleFactor(0.8)
+                            .frame(width: WheelModel.innerRadius * 2 - 40)
                     }
                 )
                 .shadow(color: .black.opacity(0.12), radius: 4)
+                .scaleEffect(model.centerHovered ? 1.06 : 1)
+                .animation(Self.hoverAnimation, value: model.centerHovered)
+                .scaleEffect(grown(appeared) ? 1 : 0.65)
+                .opacity(appeared ? 1 : 0)
+                .animation(frameAnimation, value: appeared)
         }
         .frame(width: WheelModel.diameter + 40, height: WheelModel.diameter + 40)
-        .scaleEffect(model.appeared ? 1 : 0.85)
-        .animation(.spring(response: 0.25, dampingFraction: 0.75), value: model.appeared)
+        .rotationEffect(.degrees(grown(appeared) ? 0 : -6))
+        .animation(frameAnimation, value: appeared)
     }
 }
 

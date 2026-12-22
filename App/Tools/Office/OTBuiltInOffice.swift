@@ -160,18 +160,26 @@ enum OTBuiltIn {
         let info = await renderer.json("""
         (function(){var t=document.querySelector('table');var sx=window.scrollX,sy=window.scrollY;
         var text=(document.body.innerText||'').replace(/\\s+/g,'');var hasImg=!!document.querySelector('img,svg,canvas');
-        var rows=[],cuts=[];if(t){var trs=t.rows;for(var i=0;i<trs.length;i++){var b=trs[i].getBoundingClientRect();rows.push(b.bottom+sy);
+        var rows=[],cuts=[],lines=[];
+        // 很高的列可能要在列中間分頁：記下每一行文字的底邊（同一行混用字型時取最低的）
+        document.querySelectorAll('tr').forEach(function(tr){if(tr.getBoundingClientRect().height<100)return;
+        Array.from(tr.cells).forEach(function(d){var g=document.createRange();g.selectNodeContents(d);
+        var rs=Array.from(g.getClientRects()).sort(function(a,b){return a.top-b.top}),b=null;
+        rs.forEach(function(r){if(b!==null&&r.top>b-3){lines.push(b+sy);b=r.bottom}else{b=Math.max(b===null?r.bottom:b,r.bottom)}});
+        if(b!==null)lines.push(b+sy)})});
+        if(t){var trs=t.rows;for(var i=0;i<trs.length;i++){var b=trs[i].getBoundingClientRect();rows.push(b.bottom+sy);
         if(i<300){var cs=trs[i].cells;for(var j=0;j<cs.length;j++){cuts.push(cs[j].getBoundingClientRect().right+sx)}}}}
         var w=0,h=0;var els=document.querySelectorAll('table,img,svg,canvas');
         for(var k=0;k<els.length;k++){var r=els[k].getBoundingClientRect();if(r.width>0&&r.height>0){w=Math.max(w,r.right+sx);h=Math.max(h,r.bottom+sy)}}
         if(w===0){w=document.body.scrollWidth;h=document.body.scrollHeight}
-        return JSON.stringify({w:w,h:h,rows:rows,cuts:cuts,empty:(text.length===0&&!hasImg)})})()
+        return JSON.stringify({w:w,h:h,rows:rows,cuts:cuts,lines:lines,empty:(text.length===0&&!hasImg)})})()
         """) as? [String: Any] ?? [:]
         if (info["empty"] as? Bool) == true { return [] }
         let contentW = CGFloat((info["w"] as? Double) ?? 0)
         let contentH = CGFloat((info["h"] as? Double) ?? 0)
         guard contentW > 1, contentH > 1 else { return [] }
         let rowCuts = ((info["rows"] as? [Double]) ?? []).map { CGFloat($0) }.sorted()
+        let lineCuts = ((info["lines"] as? [Double]) ?? []).map { CGFloat($0) }.sorted()
         let colCuts = Array(Set(((info["cuts"] as? [Double]) ?? []).map { CGFloat($0.rounded()) })).sorted()
 
         let margin: CGFloat = 36
@@ -189,13 +197,14 @@ enum OTBuiltIn {
         let bandH = printableH / scale
 
         // 依邊界切成區塊：盡量在欄／列交界處分頁
-        func bands(total: CGFloat, size: CGFloat, cuts: [CGFloat]) -> [(CGFloat, CGFloat)] {
+        func bands(total: CGFloat, size: CGFloat, cuts: [CGFloat], fallback: [CGFloat] = []) -> [(CGFloat, CGFloat)] {
             var result: [(CGFloat, CGFloat)] = []
             var start: CGFloat = 0
             while start < total - 0.5 {
                 var end = min(total, start + size)
                 if end < total {
-                    if let cut = cuts.last(where: { $0 > start + size * 0.25 && $0 <= start + size + 0.5 }) { end = cut }
+                    if let cut = cuts.last(where: { $0 > start + size * 0.25 && $0 <= start + size + 0.5 })
+                        ?? fallback.last(where: { $0 > start + 1 && $0 <= start + size }) { end = cut }
                 }
                 result.append((start, end))
                 start = end
@@ -203,7 +212,7 @@ enum OTBuiltIn {
             return result
         }
         let columns = bands(total: contentW, size: bandW, cuts: colCuts)
-        let rows = bands(total: contentH, size: bandH, cuts: rowCuts)
+        let rows = bands(total: contentH, size: bandH, cuts: rowCuts, fallback: lineCuts)
         var pages: [(paper: CGSize, items: [OTPageComposer.Placement])] = []
         renderer.resize(width: max(contentW, 200), height: 900)
         // 先往下、再往右（與 Excel 預設的列印順序相同）
@@ -348,12 +357,26 @@ enum OTSheetHTML {
     static func document(_ tables: [CVDataConverter.Table], gridlines: Bool) -> String {
         var body = ""
         for table in tables {
+            // 長欄平分短欄剩下的寬度，讓整張表不必縮得太小（橫向 A4 約可放 130 個字元寬）
+            let widths = OTXLSXWriter.contentWidths(table.rows)
+            let short = widths.filter { $0 <= OTXLSXWriter.longColumnWidth }
+            let limit = max(24, min(OTXLSXWriter.maxColumnWidth, (130 - short.reduce(0, +)) / max(1, widths.count - short.count)))
+            let headerRow = table.rows.firstIndex { !OTXLSXWriter.isLone($0) } ?? 0
             body += "<table class=\"worksheet\">"
             for (i, row) in table.rows.enumerated() {
-                body += "<tr>" + row.map { cell -> String in
-                    let num = i > 0 && CVDataConverter.looksNumeric(cell.replacingOccurrences(of: ",", with: ""))
-                    let cls = i == 0 ? " class=\"h\"" : (num ? " class=\"n\"" : "")
-                    return "<td\(cls)>\(CVXML.escape(cell).replacingOccurrences(of: "\n", with: "<br>"))</td>"
+                func isNumber(_ cell: String) -> Bool {
+                    i > headerRow && CVDataConverter.looksNumeric(cell.replacingOccurrences(of: ",", with: ""))
+                }
+                // 只有一格文字的列（標題）橫跨到最後一欄；數字靠右，橫跨會看起來像別欄的值
+                let lone = OTXLSXWriter.isLone(row) ? row.firstIndex { !$0.allSatisfy(\.isWhitespace) && !isNumber($0) } : nil
+                body += "<tr>" + row.prefix(lone.map { $0 + 1 } ?? row.count).enumerated().map { c, cell -> String in
+                    let cls = i == headerRow ? " class=\"h\"" : (isNumber(cell) ? " class=\"n\"" : "")
+                    let text = CVXML.escape(cell).replacingOccurrences(of: "\n", with: "<br>")
+                    // 過長的格子固定寬度並換行，否則整張表會為了塞進一頁而縮到看不清
+                    let width = c == lone ? OTXLSXWriter.maxColumnWidth : limit
+                    let long = OTXLSXWriter.longestLine(cell) > width && (c == lone || widths[c] > OTXLSXWriter.longColumnWidth)
+                    let span = c == lone && widths.count - c > 1 ? " colspan=\"\(widths.count - c)\"" : ""
+                    return "<td\(cls)\(span)>\(long ? "<div style=\"width:\(width)ch\">\(text)</div>" : text)</td>"
                 }.joined() + "</tr>"
             }
             body += "</table>"
@@ -363,7 +386,8 @@ enum OTSheetHTML {
         <!DOCTYPE html><html><head><meta charset="utf-8"><style>
         body{margin:0;font:10pt \(OTFontFallback.defaultStack);color:#111}
         table{border-collapse:collapse}
-        td{\(border)padding:2pt 5pt;white-space:pre;vertical-align:top}
+        td{\(border)padding:2pt 5pt;white-space:pre;vertical-align:top;line-height:1.4}
+        td>div{white-space:pre-wrap;overflow-wrap:anywhere}
         td.h{font-weight:600;background:#eef1f5}
         td.n{text-align:right;font-variant-numeric:tabular-nums}
         </style></head><body>\(body)</body></html>

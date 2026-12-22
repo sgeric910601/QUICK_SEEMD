@@ -12,6 +12,18 @@ extension EnvironmentValues {
     }
 }
 
+/// 卡片、膠囊這類自繪按鈕：按下時微縮並變淡。
+struct PressScaleStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .opacity(configuration.isPressed ? 0.8 : 1)
+            .animation(Motion.quick, value: configuration.isPressed)
+    }
+}
+
+// 選擇類元件在動畫裡寫入選項，各面板隨選項出現或消失的子選項就會一起淡入淡出。
+
 /// 一組選項：小標題＋內容。
 struct OptionGroup<Content: View>: View {
     let title: String
@@ -50,7 +62,7 @@ struct ChoiceCards<Value: Hashable>: View {
         VStack(spacing: 8) {
             ForEach(choices) { choice in
                 let selected = choice.value == selection
-                Button { selection = choice.value } label: {
+                Button { withAnimation(Motion.page) { selection = choice.value } } label: {
                     HStack(alignment: .center, spacing: 12) {
                         if let icon = choice.systemImage {
                             Image(systemName: icon)
@@ -88,7 +100,7 @@ struct ChoiceCards<Value: Hashable>: View {
                     )
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressScaleStyle())
             }
         }
     }
@@ -104,7 +116,7 @@ struct ChoiceChips<Value: Hashable>: View {
         FlowLayout(spacing: 6) {
             ForEach(choices) { choice in
                 let selected = choice.value == selection
-                Button { selection = choice.value } label: {
+                Button { withAnimation(Motion.page) { selection = choice.value } } label: {
                     HStack(spacing: 4) {
                         if let icon = choice.systemImage { Image(systemName: icon) }
                         Text(choice.title)
@@ -116,7 +128,7 @@ struct ChoiceChips<Value: Hashable>: View {
                     .overlay(Capsule().strokeBorder(selected ? Color.clear : Color.primary.opacity(0.12)))
                     .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PressScaleStyle())
                 .help(choice.subtitle ?? "")
             }
         }
@@ -129,7 +141,7 @@ struct SegmentedOption<Value: Hashable>: View {
     let choices: [OptionChoice<Value>]
 
     var body: some View {
-        Picker("", selection: $selection) {
+        Picker("", selection: $selection.animation(Motion.page)) {
             ForEach(choices) { Text($0.title).tag($0.value) }
         }
         .pickerStyle(.segmented)
@@ -166,7 +178,7 @@ struct OptionToggle: View {
     @Environment(\.toolTint) private var tint
 
     var body: some View {
-        Toggle(isOn: $isOn) {
+        Toggle(isOn: $isOn.animation(Motion.page)) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.callout)
                 if let subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary) }

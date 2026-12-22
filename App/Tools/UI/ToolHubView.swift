@@ -19,31 +19,35 @@ struct ToolHubView: View {
         ScrollView {
             VStack(spacing: 26) {
                 header
-                if !state.inbox.isEmpty { InboxBanner() }
+                if !state.inbox.isEmpty { InboxBanner().transition(.asymmetric(insertion: .move(edge: .top).combined(with: .opacity), removal: .identity)) }
                 filterBar
                 let sections = categories.map { ($0, tools(in: $0)) }.filter { !$0.1.isEmpty }
-                if sections.isEmpty {
-                    emptyResult
-                }
-                ForEach(sections, id: \.0) { c, list in
-                    VStack(alignment: .leading, spacing: 12) {
-                        if category == nil {
-                            HStack(spacing: 8) {
-                                Image(systemName: c.symbol).foregroundStyle(c.tint)
-                                Text(c.title).font(.title3.weight(.bold))
-                                Text("\(list.count)").font(.callout.weight(.semibold)).foregroundStyle(.secondary)
-                                    .padding(.horizontal, 7).padding(.vertical, 1)
-                                    .background(Capsule().fill(Color.primary.opacity(0.07)))
+                VStack(spacing: 26) {
+                    if sections.isEmpty {
+                        emptyResult.transition(.opacity)
+                    }
+                    ForEach(sections, id: \.0) { c, list in
+                        VStack(alignment: .leading, spacing: 12) {
+                            if category == nil {
+                                HStack(spacing: 8) {
+                                    Image(systemName: c.symbol).foregroundStyle(c.tint)
+                                    Text(c.title).font(.title3.weight(.bold))
+                                    Text("\(list.count)").font(.callout.weight(.semibold)).foregroundStyle(.secondary)
+                                        .padding(.horizontal, 7).padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.primary.opacity(0.07)))
+                                }
                             }
-                        }
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 215, maximum: 360), spacing: 14)], spacing: 14) {
-                            ForEach(list) { tool in
-                                ToolCard(tool: tool) { state.open(tool, files: state.inboxFiles(for: tool)) }
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 215, maximum: 360), spacing: 14)], spacing: 14) {
+                                ForEach(list) { tool in
+                                    ToolCard(tool: tool) { state.open(tool, files: state.inboxFiles(for: tool)) }
+                                }
                             }
                         }
                     }
                 }
+                .animation(Motion.page, value: search)
             }
+            .animation(Motion.page, value: state.inbox)
             .padding(.horizontal, 32)
             .padding(.top, 26)
             .padding(.bottom, 40)
@@ -56,7 +60,7 @@ struct ToolHubView: View {
             return true
         }
         .overlay {
-            if dropTargeted {
+            ZStack { if dropTargeted {
                 RoundedRectangle(cornerRadius: 18)
                     .strokeBorder(style: StrokeStyle(lineWidth: 3, dash: [10, 7]))
                     .foregroundStyle(Color.accentColor)
@@ -64,7 +68,8 @@ struct ToolHubView: View {
                     .overlay(Label("放開即可選擇要使用的工具", systemImage: "tray.and.arrow.down.fill").font(.title2.weight(.semibold)))
                     .padding(14)
                     .allowsHitTesting(false)
-            }
+            } }
+            .animation(Motion.quick, value: dropTargeted)
         }
     }
 
@@ -154,8 +159,8 @@ private struct FilterPill: View {
                 .overlay(Capsule().strokeBorder(selected ? Color.clear : Color.primary.opacity(0.12)))
                 .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
-        .onHover { hover = $0 }
+        .buttonStyle(PressScaleStyle())
+        .onHover { h in withAnimation(Motion.quick) { hover = h } }
     }
 }
 
@@ -193,8 +198,8 @@ struct ToolCard: View {
             .offset(y: hover ? -3 : 0)
             .contentShape(RoundedRectangle(cornerRadius: 14))
         }
-        .buttonStyle(.plain)
-        .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hover = h } }
+        .buttonStyle(PressScaleStyle())
+        .onHover { h in withAnimation(Motion.quick) { hover = h } }
         .help(tool.subtitle)
     }
 }

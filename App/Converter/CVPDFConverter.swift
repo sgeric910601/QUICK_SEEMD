@@ -86,6 +86,12 @@ enum CVPDFConverter {
         return ctx.makeImage() ?? image
     }
 
+    /// 字距拉開的中文，PDFKit 會在字與字之間補空白（「標題 文字」）：兩邊都是中日文字或全形標點時拿掉這個空白。
+    static func joinCJKSpacing(_ s: String) -> String {
+        let cjk = #"[\p{Han}\p{Hiragana}\p{Katakana}\x{3000}-\x{303F}\x{FF00}-\x{FFEF}]"#
+        return s.replacingOccurrences(of: "(?<=\(cjk)) (?=\(cjk))", with: "", options: .regularExpression)
+    }
+
     /// PDF → 純文字。若整份 PDF 沒有文字層（掃描檔），自動改用 OCR。
     static func toText(_ input: URL, forceOCR: Bool, workDir: URL, progress: @Sendable (Double) -> Void) throws -> [URL] {
         let out = workDir.appendingPathComponent(CVFileNaming.fileName(CVFileNaming.baseName(of: input), "txt"))
@@ -94,7 +100,7 @@ enum CVPDFConverter {
         var pages: [String] = []
         if !forceOCR {
             for i in 0..<doc.pageCount {
-                pages.append(doc.page(at: i)?.string ?? "")
+                pages.append(joinCJKSpacing(doc.page(at: i)?.string ?? ""))
             }
         }
         let hasText = pages.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }

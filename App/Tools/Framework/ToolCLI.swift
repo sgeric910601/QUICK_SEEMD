@@ -18,6 +18,8 @@ enum ToolCLI {
         let job: ToolJob
         if let tool = tools.first(where: { $0.id == id }) {
             let session = tool.makeSession()
+            // 基底 ToolSession 沒有工作（只有自訂頁面的工具，例如萬用轉換），不能回報成功卻什麼都沒做
+            if type(of: session) == ToolSession.self { throw Failure(message: "「\(tool.title)」只能在 App 內操作，請改用右鍵動作代碼") }
             session.filesDidChange(files)
             configure?(session)
             if files.count < tool.minimumFiles { throw Failure(message: "至少需要 \(tool.minimumFiles) 個檔案") }

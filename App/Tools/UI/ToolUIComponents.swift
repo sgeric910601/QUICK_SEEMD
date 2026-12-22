@@ -51,14 +51,17 @@ struct FileThumbnail: View {
                     .aspectRatio(contentMode: .fit)
                     .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
                     .shadow(color: .black.opacity(0.18), radius: 3, y: 1.5)
+                    .transition(.opacity)
             } else {
                 Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
                     .resizable()
                     .aspectRatio(contentMode: .fit)
                     .padding(maxSize.width * 0.12)
+                    .transition(.opacity)
             }
         }
         .frame(width: maxSize.width, height: maxSize.height)
+        .animation(Motion.page, value: image == nil)
         .task(id: url) { image = await ToolThumbnails.shared.thumbnail(for: url, size: maxSize) }
     }
 }
@@ -96,13 +99,17 @@ struct ToolPrimaryButtonStyle: ButtonStyle {
                     .brightness(configuration.isPressed ? -0.08 : 0)
             )
             .shadow(color: isEnabled ? tint.opacity(0.35) : .clear, radius: 8, y: 3)
-            .scaleEffect(configuration.isPressed ? 0.985 : 1)
+            .scaleEffect(configuration.isPressed ? 0.98 : 1)
+            .animation(Motion.quick, value: configuration.isPressed)
+            .animation(Motion.quick, value: isEnabled)
             .contentShape(Rectangle())
     }
 }
 
 /// 次要按鈕（白底外框）。
 struct ToolSecondaryButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.body.weight(.medium))
@@ -114,6 +121,9 @@ struct ToolSecondaryButtonStyle: ButtonStyle {
                     .brightness(configuration.isPressed ? -0.05 : 0)
             )
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.14)))
+            .opacity(isEnabled ? 1 : 0.5)
+            .scaleEffect(configuration.isPressed ? 0.98 : 1)
+            .animation(Motion.quick, value: configuration.isPressed)
             .contentShape(Rectangle())
     }
 }

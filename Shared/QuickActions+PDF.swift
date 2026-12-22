@@ -17,6 +17,12 @@ extension QuickActionManifest {
                         group: "PDF", inputTypes: ["com.adobe.pdf"], toolID: "pdf.rotate"),
         QuickActionInfo(id: "pdf.add-page-numbers", title: "加上頁碼", symbol: "number.square",
                         group: "PDF", inputTypes: ["com.adobe.pdf"], toolID: "pdf.page-numbers"),
+        QuickActionInfo(id: "pdf.tables-csv", title: "擷取表格成 CSV", symbol: "tablecells",
+                        group: "PDF", inputTypes: ["com.adobe.pdf"], toolID: "pdf.tables-to-csv"),
+        QuickActionInfo(id: "pdf.repair-pdf", title: "修復 PDF", symbol: "wrench.and.screwdriver",
+                        group: "PDF", inputTypes: ["com.adobe.pdf"], toolID: "pdf.repair"),
+        QuickActionInfo(id: "pdf.nup-two", title: "兩頁並排成一張（拼版）", symbol: "rectangle.split.2x1",
+                        group: "PDF", inputTypes: ["com.adobe.pdf"], toolID: "pdf.nup"),
         QuickActionInfo(id: "pdf.images-to-pdf", title: "合併成一個 PDF", symbol: "photo.stack",
                         group: "PDF", inputTypes: ["public.image"], toolID: "pdf.from-images", combinesFiles: true),
     ]

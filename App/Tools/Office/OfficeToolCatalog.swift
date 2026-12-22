@@ -9,6 +9,7 @@ enum OfficeToolCatalog {
         wordToPDF, excelToPDF, powerpointToPDF,
         pdfToWord, pdfToExcel, pdfToPowerPoint,
         wordConvert, excelConvert, powerpointConvert,
+        tablesToCSV,
     ]
 
     // MARK: Office → PDF

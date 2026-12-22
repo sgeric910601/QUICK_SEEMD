@@ -11,6 +11,8 @@ struct ToolPageView: View {
     @State private var progress: Double = 0
     @State private var message = ""
     @State private var task: Task<Void, Never>?
+    @State private var runID = UUID()
+    @State private var cancelling = false
     @State private var note: String?
     @State private var dropTargeted = false
     @State private var dragging: URL?
@@ -36,16 +38,18 @@ struct ToolPageView: View {
             ZStack {
                 switch phase {
                 case .editing, .running:
-                    if files.isEmpty { landing } else { workspace }
+                    if files.isEmpty { landing.transition(Motion.swap) } else { workspace.transition(Motion.swap) }
                 case .done(let outputs):
                     ToolResultView(tool: tool, inputs: files, outputs: outputs, summary: ToolResultView.summary(from: message, files: files),
                                    onBack: { phase = .editing },
                                    onRestart: { files = []; phase = .editing })
+                        .transition(Motion.swap)
                 case .failed(let reason):
-                    failure(reason)
+                    failure(reason).transition(Motion.swap)
                 }
                 if phase == .running { runningOverlay }
             }
+            .animation(Motion.page, value: phase)
         }
         .environment(\.toolTint, tool.tint)
         .onAppear { session.filesDidChange(files) }
@@ -83,6 +87,8 @@ struct ToolPageView: View {
         VStack(spacing: 16) {
             Spacer(minLength: 20)
             ToolIcon(tool: tool, size: 78)
+                .scaleEffect(dropTargeted ? 1.12 : 1)
+                .animation(Motion.celebrate, value: dropTargeted)
                 .padding(.bottom, 6)
             Text(tool.title).font(.system(size: 34, weight: .heavy))
             Text(tool.subtitle)
@@ -104,7 +110,7 @@ struct ToolPageView: View {
         .padding(30)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(HubBackground(tint: tool.tint))
-        .overlay { dropHighlight }
+        .overlay { ZStack { dropHighlight }.animation(Motion.quick, value: dropTargeted) }
         .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
             ToolDrop.loadURLs(providers) { add($0) }
             return true
@@ -135,20 +141,20 @@ struct ToolPageView: View {
     private var filesArea: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Text("\(files.count) 個檔案").font(.headline)
+                Text("\(files.count) 個檔案").font(.headline).contentTransition(.numericText(value: Double(files.count)))
                 if tool.reorderable && files.count > 1 {
                     Text("拖曳卡片可調整順序").font(.callout).foregroundStyle(.secondary)
                     Menu {
-                        Button("依名稱 A → Z") { files.sort { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending } }
-                        Button("依名稱 Z → A") { files.sort { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending } }
-                        Button("反轉順序") { files.reverse() }
+                        Button("依名稱 A → Z") { withAnimation(Motion.page) { files.sort { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending } } }
+                        Button("依名稱 Z → A") { withAnimation(Motion.page) { files.sort { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending } } }
+                        Button("反轉順序") { withAnimation(Motion.page) { files.reverse() } }
                     } label: { Label("排序", systemImage: "arrow.up.arrow.down") }
                         .menuStyle(.borderlessButton)
                         .fixedSize()
                 }
                 if let note { Label(note, systemImage: "exclamationmark.triangle.fill").font(.callout).foregroundStyle(.orange).lineLimit(1) }
                 Spacer()
-                Button("全部移除") { files = [] }
+                Button("全部移除") { withAnimation(Motion.page) { files = [] } }
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
             }
@@ -162,9 +168,10 @@ struct ToolPageView: View {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 158, maximum: 190), spacing: 16)], spacing: 16) {
                         ForEach(Array(files.enumerated()), id: \.element) { index, url in
                             FileCard(url: url, order: tool.reorderable && files.count > 1 ? index + 1 : nil, tint: tool.tint) {
-                                withAnimation(.easeOut(duration: 0.15)) { files.removeAll { $0 == url } }
+                                withAnimation(Motion.page) { files.removeAll { $0 == url } }
                             }
                             .opacity(dragging == url ? 0.35 : 1)
+                            .transition(.scale(scale: 0.92).combined(with: .opacity))
                             .onDrag {
                                 dragging = url
                                 return NSItemProvider(object: url.path as NSString)
@@ -180,7 +187,7 @@ struct ToolPageView: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor).overlay(Color.primary.opacity(0.035)))
-        .overlay { dropHighlight }
+        .overlay { ZStack { dropHighlight }.animation(Motion.quick, value: dropTargeted) }
         .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
             ToolDrop.loadURLs(providers) { add($0) }
             return true
@@ -214,6 +221,7 @@ struct ToolPageView: View {
                     Label(reason, systemImage: "exclamationmark.triangle.fill")
                         .font(.callout)
                         .foregroundStyle(.orange)
+                        .transition(.opacity)
                 }
                 Button(action: run) {
                     HStack {
@@ -228,6 +236,7 @@ struct ToolPageView: View {
                 .keyboardShortcut(.return, modifiers: .command)
             }
             .padding(16)
+            .animation(Motion.quick, value: validation)
         }
         .background(Color(nsColor: .windowBackgroundColor))
     }
@@ -239,11 +248,16 @@ struct ToolPageView: View {
         let job = session.makeJob()
         let input = files
         let output = ToolOutputSettings.shared.output
+        let id = UUID()
+        runID = id
+        cancelling = false
         progress = 0
         message = "準備中…"
         phase = .running
         let context = ToolContext(output: output) { p, msg in
-            Task { @MainActor in
+            // 主佇列先進先出，訊息才不會亂序；已取消的那次工作晚到的回報不能寫進新的一次
+            DispatchQueue.main.async {
+                guard runID == id else { return }
                 progress = max(progress, p)
                 if let msg { message = msg }
             }
@@ -261,31 +275,34 @@ struct ToolPageView: View {
         }
     }
 
-    private var runningOverlay: some View {
-        ZStack {
-            Color.black.opacity(0.16).ignoresSafeArea()
-            VStack(spacing: 14) {
-                ToolIcon(tool: tool, size: 52)
-                Text("\(Int(progress * 100))%")
-                    .font(.system(size: 36, weight: .heavy).monospacedDigit())
-                ProgressView(value: progress)
-                    .progressViewStyle(.linear)
-                    .tint(tool.tint)
-                    .frame(width: 320)
-                Text(message.isEmpty ? "處理中…" : message)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-                    .frame(width: 320)
-                Button("取消") { task?.cancel() }
-                    .buttonStyle(ToolSecondaryButtonStyle())
-                    .keyboardShortcut(.cancelAction)
-            }
-            .padding(30)
-            .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(.regularMaterial))
-            .shadow(color: .black.opacity(0.2), radius: 30, y: 10)
+    @ViewBuilder private var runningOverlay: some View {
+        // 兩個並列而不包成一個容器，卡片才會有自己的縮放轉場；結束時立刻移除，才不會擋住下一個畫面的點擊
+        Color.black.opacity(0.16).ignoresSafeArea().transition(.asymmetric(insertion: .opacity, removal: .identity))
+        VStack(spacing: 14) {
+            ToolIcon(tool: tool, size: 52)
+            Text("\(Int(progress * 100))%")
+                .font(.system(size: 36, weight: .heavy).monospacedDigit())
+                .contentTransition(.numericText(value: progress))
+                .animation(Motion.quick, value: Int(progress * 100))
+            ProgressView(value: progress)
+                .progressViewStyle(.linear)
+                .tint(tool.tint)
+                .frame(width: 320)
+                .animation(.linear(duration: 0.2), value: progress)
+            Text(cancelling ? "正在取消…" : (message.isEmpty ? "處理中…" : message))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .frame(width: 320)
+            Button("取消") { cancelling = true; task?.cancel() }
+                .buttonStyle(ToolSecondaryButtonStyle())
+                .disabled(cancelling)
+                .keyboardShortcut(.cancelAction)
         }
-        .transition(.opacity)
+        .padding(30)
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(.regularMaterial))
+        .shadow(color: .black.opacity(0.2), radius: 30, y: 10)
+        .transition(.asymmetric(insertion: .scale(scale: 0.94).combined(with: .opacity), removal: .identity))
     }
 
     private func failure(_ reason: String) -> some View {
@@ -323,7 +340,7 @@ struct ToolPageView: View {
         var merged = files
         for u in accepted where !merged.contains(u) { merged.append(u) }
         if !tool.allowsMultiple, let last = accepted.last { merged = [last] }
-        withAnimation(.easeOut(duration: 0.15)) { files = merged }
+        withAnimation(Motion.page) { files = merged }
     }
 }
 
@@ -345,6 +362,7 @@ struct FileCard: View {
                     Text("\(order)")
                         .font(.caption.weight(.bold).monospacedDigit())
                         .foregroundStyle(.white)
+                        .contentTransition(.numericText(value: Double(order)))
                         .frame(minWidth: 20, minHeight: 20)
                         .background(Circle().fill(tint))
                 }
@@ -376,7 +394,8 @@ struct FileCard: View {
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(hover ? tint.opacity(0.6) : Color.primary.opacity(0.08)))
         .shadow(color: .black.opacity(hover ? 0.12 : 0.05), radius: hover ? 10 : 3, y: hover ? 4 : 1)
-        .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hover = h } }
+        .offset(y: hover ? -2 : 0)
+        .onHover { h in withAnimation(Motion.quick) { hover = h } }
         .help(url.path)
     }
 }
@@ -405,8 +424,8 @@ private struct AddMoreCard: View {
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { hover = $0 }
+        .buttonStyle(PressScaleStyle())
+        .onHover { h in withAnimation(Motion.quick) { hover = h } }
     }
 }
 
@@ -421,7 +440,7 @@ private struct ReorderDelegate: DropDelegate {
     func dropEntered(info: DropInfo) {
         guard enabled, let dragging, dragging != item,
               let from = files.firstIndex(of: dragging), let to = files.firstIndex(of: item) else { return }
-        withAnimation(.easeOut(duration: 0.18)) {
+        withAnimation(Motion.page) {
             files.move(fromOffsets: IndexSet(integer: from), toOffset: to > from ? to + 1 : to)
         }
     }

@@ -87,20 +87,24 @@ final class FloatShelf: ObservableObject {
     static let shared = FloatShelf()
     @Published var items: [URL] = []
     private var panel: NSPanel?
+    private let fade = PanelFade()
 
     func add(_ urls: [URL]) {
+        fade.flush()   // 先清完淡出中的舊項目，再放進同一個檔案才不會一起被清掉
         for u in urls where !items.contains(u) { items.append(u) }
         show()
     }
 
     func remove(_ url: URL) {
+        if items == [url] { return clear() }
         items.removeAll { $0 == url }
-        if items.isEmpty { hide() } else { resize() }
+        resize()
     }
 
     func clear() {
-        items.removeAll()
-        hide()
+        // 淡出結束才清空，否則架子會先顯示 0 個
+        guard let panel else { return items.removeAll() }
+        fade.hide(panel) { self.items.removeAll() }
     }
 
     private func show() {
@@ -123,7 +127,7 @@ final class FloatShelf: ObservableObject {
             }
         }
         resize()
-        panel?.orderFrontRegardless()
+        if let panel { fade.show(panel) }
     }
 
     private func resize() {
@@ -132,10 +136,8 @@ final class FloatShelf: ObservableObject {
         var frame = panel.frame
         frame.origin.y += frame.height - height
         frame.size = NSSize(width: 250, height: height)
-        panel.setFrame(frame, display: true, animate: true)
+        panel.setFrame(frame, display: true, animate: panel.isVisible && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
     }
-
-    private func hide() { panel?.orderOut(nil) }
 }
 
 private struct FloatShelfView: View {
@@ -158,16 +160,19 @@ private struct FloatShelfView: View {
             ScrollView {
                 VStack(spacing: 2) {
                     ForEach(shelf.items, id: \.self) { url in
-                        ShelfRow(url: url)
+                        ShelfRow(url: url).transition(.opacity)
                     }
                 }
                 .padding(6)
+                .animation(Motion.page, value: shelf.items)
             }
         }
         .frame(width: 250)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.regularMaterial))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
             .strokeBorder(dropTargeted ? Color.accentColor : Color.primary.opacity(0.12), lineWidth: dropTargeted ? 2 : 1))
+        .animation(Motion.quick, value: dropTargeted)
+        .respectsReducedMotion()
         .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
             ToolDrop.loadURLs(providers) { shelf.add($0) }
             return true
@@ -193,7 +198,7 @@ private struct ShelfRow: View {
         .padding(.horizontal, 6).padding(.vertical, 4)
         .background(RoundedRectangle(cornerRadius: 8).fill(hover ? Color.primary.opacity(0.07) : .clear))
         .contentShape(Rectangle())
-        .onHover { hover = $0 }
+        .onHover { h in withAnimation(Motion.quick) { hover = h } }
         .onTapGesture(count: 2) { NSWorkspace.shared.open(url) }
         .onDrag { NSItemProvider(contentsOf: url) ?? NSItemProvider() }
         .help("拖到任何地方使用；雙按打開")

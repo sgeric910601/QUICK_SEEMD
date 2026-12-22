@@ -232,9 +232,10 @@ enum QSNotebook {
                             atts["nb-img-\(imageCount)"] = QSAttachment(data: img, contentType: .jpeg)
                             body = "<img src=\"cid:nb-img-\(imageCount)\" alt=\"\">"
                         } else if let svg = d["image/svg+xml"].map(joined) {
-                            body = svg
+                            // SVG 是可執行內容（可含 <script>），.ipynb 又是常被轉寄的格式，所以只顯示原始碼
+                            body = "<pre class=\"raw-html\">\(QSHTML.escape(svg))</pre>"
                         } else if let h = d["text/html"].map(joined) {
-                            body = h
+                            body = "<pre class=\"raw-html\">\(QSHTML.escape(h))</pre>"
                         } else if let md = d["text/markdown"].map(joined) {
                             body = "<div class=\"md\">\(QSMarkdown.render(md, baseURL: nil).html)</div>"
                         } else if let t = d["text/plain"].map(joined) {

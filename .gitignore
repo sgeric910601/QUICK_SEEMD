@@ -3,3 +3,8 @@ DerivedData/
 *.xcuserstate
 xcuserdata/
 .DS_Store
+.env
+.env.*
+*.pem
+*.p12
+*.key
